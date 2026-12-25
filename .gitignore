@@ -1,0 +1,4 @@
+.venv/
+.env
+nutri.db
+__pycache__/
