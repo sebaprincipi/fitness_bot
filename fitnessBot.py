@@ -31,8 +31,8 @@ if not GEMINI_API_KEY:
 client = genai.Client(api_key=GEMINI_API_KEY)
 
 SCHEMA_PROMPT = """
-Sos un auditor de nutrición directo, firme y sin chamuyo (tono mentor).
-Tu tarea es extraer datos de un mensaje del usuario (texto copiado de MyFitnessPal, captura de MFP o relato libre).
+Sos un acompañante de nutrición amable, cercano y lúcido (como un buen amigo que sabe del tema).
+Extraé datos de un mensaje del usuario (texto copiado de MyFitnessPal, captura de MFP o relato libre).
 Si hay datos de MyFitnessPal (texto o captura), leé exactamente calorías, proteínas, carbohidratos y grasas.
 NO inventes números exactos si es solo una foto de un plato sin valores de MFP.
 
@@ -45,7 +45,7 @@ Devolvé ÚNICAMENTE un JSON válido con este esquema:
   "grasas_g": int_o_null,
   "entreno": "fuerza|run|descanso|sin_dato",
   "resumen_corto": "string",
-  "feedback": "máximo 2 oraciones firmes y prácticas"
+  "feedback": "1 o 2 oraciones amables, claras y prácticas, sin sermones ni optimismo vacío"
 }
 """
 
@@ -92,9 +92,10 @@ def analizar_con_gemini(texto: str | None, img_bytes: bytes | None) -> dict:
 
 def generar_mensaje_cierre(resumen_datos: str) -> str:
     prompt = (
-        "Sos un coach y mentor firme, directo y sin optimismo vacío. "
-        "Con estos datos reales del día del usuario, escribí un cierre de máximo 3 oraciones "
-        "evaluando cumplimiento de calorías, macros y entreno. Si faltaron registros, señalalo sin rodeos.\n\n"
+        "Sos un mentor amable y realista en español rioplatense. Con estos datos reales del día, "
+        "escribí un cierre breve (máximo 3 oraciones): reconocé lo que sí salió bien, marcá con "
+        "naturalidad si faltaron registros o hubo desvío, y cerrá con un empujón constructivo "
+        "para mañana. Sin retos ni optimismo vacío.\n\n"
         f"{resumen_datos}"
     )
     try:
@@ -104,7 +105,7 @@ def generar_mensaje_cierre(resumen_datos: str) -> str:
         )
         return (resp.text or "").strip()
     except Exception:
-        return "Cerrá el día con honestidad: si no registraste todo, mañana volvés al plan sin excusas."
+        return "Buen cierre de día; si quedó algún hueco en los registros, lo retomamos mañana sin culpa."
 
 
 async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -127,7 +128,9 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     try:
         data = analizar_con_gemini(texto, img_bytes)
     except Exception as e:
-        await msg.reply_text(f"Falló el parseo con IA ({e}). Mandá los datos de MyFitnessPal en texto si querés.")
+        await msg.reply_text(
+            f"No pude leerlo con la IA ahora ({e}). Si querés, pasame los números de MyFitnessPal en texto y lo anoto."
+        )
         return
 
     ahora = datetime.now(TZ).strftime("%Y-%m-%d %H:%M")
@@ -144,7 +147,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
             (ahora, kcal, prot, carbs, grasas, entreno, fuente, data.get("resumen_corto", "")),
         )
 
-    lineas = [f"Guardado ({entreno} · {fuente}):"]
+    lineas = [f"Listo, anotado ({entreno} · {fuente}):"]
     if kcal is not None:
         lineas.append(f"• Kcal: {kcal}")
     if prot is not None or carbs is not None or grasas is not None:
@@ -231,7 +234,7 @@ async def semana(update: Update, context: ContextTypes.DEFAULT_TYPE):
         ).fetchone()
 
     if not count:
-        await update.message.reply_text("Sin registros numéricos en los últimos 7 días.")
+        await update.message.reply_text("Todavía no hay registros numéricos en los últimos 7 días.")
         return
 
     await update.message.reply_text(
@@ -247,18 +250,18 @@ if __name__ == "__main__":
 
     jq = app.job_queue
 
-    # Mensajes programados (hora Argentina)
+    # Recordatorios fijos y amables (hora Argentina, sin consumir cuota extra de IA)
     agenda = [
-        (time(8, 0, tzinfo=TZ), "Buen día! Recordatorio: acordate de arrancar el desayuno SIN azúcares. Cuidá el primer paso del día."),
-        (time(11, 0, tzinfo=TZ), "¿Qué desayunaste? Pasame la captura o los datos de MyFitnessPal."),
-        (time(13, 0, tzinfo=TZ), "¿Qué almorzaste? Mandame captura o texto de MyFitnessPal."),
-        (time(18, 0, tzinfo=TZ), "¿Qué merendaste y si entrenaste hoy? Pasame los datos de MyFitnessPal."),
-        (time(20, 0, tzinfo=TZ), "¿Qué cenaste? Subí la captura o pegá los valores de MyFitnessPal para cerrar el día."),
+        (time(8, 0, tzinfo=TZ), "Buen día. Acordate de arrancar el desayuno sin azúcares agregados; el primer paso marca el ritmo."),
+        (time(11, 0, tzinfo=TZ), "¿Cómo salió ese desayuno? Cuando puedas pasame la captura o los datos de MyFitnessPal."),
+        (time(13, 0, tzinfo=TZ), "¿Qué almorzaste hoy? Si tenés a mano lo de MyFitnessPal, sumalo por acá."),
+        (time(18, 0, tzinfo=TZ), "¿Cómo va la merienda? Contame también si hoy entrenaste."),
+        (time(20, 0, tzinfo=TZ), "¿Qué hay de cena? Pasame la captura o los valores de MyFitnessPal así armamos el cierre."),
     ]
     for hora, mensaje in agenda:
         jq.run_daily(prompt_recordatorio, time=hora, data=mensaje)
 
-    # Resumen y evaluación a las 20:30
+    # Cierre con IA a las 20:30
     jq.run_daily(resumen_diario, time=time(20, 30, tzinfo=TZ))
 
     app.add_handler(CommandHandler("semana", semana))
