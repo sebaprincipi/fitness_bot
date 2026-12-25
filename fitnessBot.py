@@ -19,22 +19,30 @@ ALLOWED_ID = int(os.getenv("ALLOWED_CHAT_ID"))
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
 KCAL_META = int(os.getenv("KCAL_META", "2200"))
 PROT_META = int(os.getenv("PROT_META", "150"))
+CARBS_META = int(os.getenv("CARBS_META", "200"))
+GRASAS_META = int(os.getenv("GRASAS_META", "70"))
 TZ = ZoneInfo(os.getenv("TZ", "America/Argentina/Buenos_Aires"))
 
-DB_PATH = "/opt/nutri-bot/nutri.db" if os.path.exists("/opt/nutri-bot") else "nutri.db"
+DB_PATH = os.getenv("DB_PATH", "/data/nutri.db" if os.path.exists("/data") else "nutri.db")
+
+if not GEMINI_API_KEY:
+    raise RuntimeError("Falta GEMINI_API_KEY en las variables de entorno.")
 
 client = genai.Client(api_key=GEMINI_API_KEY)
 
 SCHEMA_PROMPT = """
 Sos un auditor de nutrición directo, firme y sin chamuyo (tono mentor).
-Tu tarea es extraer datos de un mensaje del usuario (texto de MyFitnessPal, captura de MFP o relato).
-Si hay captura de MyFitnessPal, leé calorías y proteína reales; NO inventes calorías si es solo una foto de un plato sin números.
+Tu tarea es extraer datos de un mensaje del usuario (texto copiado de MyFitnessPal, captura de MFP o relato libre).
+Si hay datos de MyFitnessPal (texto o captura), leé exactamente calorías, proteínas, carbohidratos y grasas.
+NO inventes números exactos si es solo una foto de un plato sin valores de MFP.
 
 Devolvé ÚNICAMENTE un JSON válido con este esquema:
 {
   "tiene_numeros_mfp": true/false,
   "kcal": int_o_null,
   "prot_g": int_o_null,
+  "carbs_g": int_o_null,
+  "grasas_g": int_o_null,
   "entreno": "fuerza|run|descanso|sin_dato",
   "resumen_corto": "string",
   "feedback": "máximo 2 oraciones firmes y prácticas"
@@ -51,11 +59,19 @@ def init_db():
                 fecha TEXT NOT NULL,
                 kcal INTEGER,
                 prot INTEGER,
+                carbs INTEGER,
+                grasas INTEGER,
                 entreno TEXT NOT NULL,
                 fuente TEXT NOT NULL,
                 nota TEXT
             )
         """)
+        # Migración automática si la tabla ya existía sin carbs/grasas
+        cols = {row[1] for row in conn.execute("PRAGMA table_info(logs)").fetchall()}
+        if "carbs" not in cols:
+            conn.execute("ALTER TABLE logs ADD COLUMN carbs INTEGER")
+        if "grasas" not in cols:
+            conn.execute("ALTER TABLE logs ADD COLUMN grasas INTEGER")
 
 
 def analizar_con_gemini(texto: str | None, img_bytes: bytes | None) -> dict:
@@ -72,6 +88,23 @@ def analizar_con_gemini(texto: str | None, img_bytes: bytes | None) -> dict:
         config=types.GenerateContentConfig(response_mime_type="application/json"),
     )
     return json.loads(resp.text)
+
+
+def generar_mensaje_cierre(resumen_datos: str) -> str:
+    prompt = (
+        "Sos un coach y mentor firme, directo y sin optimismo vacío. "
+        "Con estos datos reales del día del usuario, escribí un cierre de máximo 3 oraciones "
+        "evaluando cumplimiento de calorías, macros y entreno. Si faltaron registros, señalalo sin rodeos.\n\n"
+        f"{resumen_datos}"
+    )
+    try:
+        resp = client.models.generate_content(
+            model="gemini-2.5-flash",
+            contents=prompt,
+        )
+        return (resp.text or "").strip()
+    except Exception:
+        return "Cerrá el día con honestidad: si no registraste todo, mañana volvés al plan sin excusas."
 
 
 async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -94,80 +127,117 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     try:
         data = analizar_con_gemini(texto, img_bytes)
     except Exception as e:
-        await msg.reply_text(f"Falló el parseo con IA ({e}). Mandá los números a mano si querés.")
+        await msg.reply_text(f"Falló el parseo con IA ({e}). Mandá los datos de MyFitnessPal en texto si querés.")
         return
 
     ahora = datetime.now(TZ).strftime("%Y-%m-%d %H:%M")
     entreno = data.get("entreno") or "sin_dato"
     kcal = data.get("kcal")
     prot = data.get("prot_g")
+    carbs = data.get("carbs_g")
+    grasas = data.get("grasas_g")
     fuente = "mfp_img" if (img_bytes and data.get("tiene_numeros_mfp")) else ("foto_sin_mfp" if img_bytes else "texto")
 
     with sqlite3.connect(DB_PATH) as conn:
         conn.execute(
-            "INSERT INTO logs (fecha, kcal, prot, entreno, fuente, nota) VALUES (?, ?, ?, ?, ?, ?)",
-            (ahora, kcal, prot, entreno, fuente, data.get("resumen_corto", "")),
+            "INSERT INTO logs (fecha, kcal, prot, carbs, grasas, entreno, fuente, nota) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            (ahora, kcal, prot, carbs, grasas, entreno, fuente, data.get("resumen_corto", "")),
         )
 
-    lineas = [f"Registro ({entreno} · {fuente}):"]
+    lineas = [f"Guardado ({entreno} · {fuente}):"]
     if kcal is not None:
-        lineas.append(f"• Kcal: {kcal} ({kcal - KCAL_META:+d} vs meta)")
-    if prot is not None:
-        lineas.append(f"• Prot: {prot}g ({prot - PROT_META:+d}g vs meta)")
+        lineas.append(f"• Kcal: {kcal}")
+    if prot is not None or carbs is not None or grasas is not None:
+        lineas.append(
+            f"• Macros: Prot {prot if prot is not None else '-'}g | "
+            f"Carbs {carbs if carbs is not None else '-'}g | "
+            f"Grasas {grasas if grasas is not None else '-'}g"
+        )
     if data.get("feedback"):
         lineas.append(f"• {data['feedback']}")
 
     await msg.reply_text("\n".join(lineas))
 
 
-async def prompt_checkin(context: ContextTypes.DEFAULT_TYPE):
-    slot = context.job.data
+async def prompt_recordatorio(context: ContextTypes.DEFAULT_TYPE):
+    await context.bot.send_message(chat_id=ALLOWED_ID, text=context.job.data)
+
+
+async def resumen_diario(context: ContextTypes.DEFAULT_TYPE):
+    hoy = datetime.now(TZ).strftime("%Y-%m-%d")
+
+    with sqlite3.connect(DB_PATH) as conn:
+        row = conn.execute(
+            """
+            SELECT
+                COUNT(*),
+                COALESCE(SUM(kcal), 0),
+                COALESCE(SUM(prot), 0),
+                COALESCE(SUM(carbs), 0),
+                COALESCE(SUM(grasas), 0)
+            FROM logs
+            WHERE fecha LIKE ?
+            """,
+            (f"{hoy}%",),
+        ).fetchone()
+
+        entrenos = conn.execute(
+            "SELECT DISTINCT entreno FROM logs WHERE fecha LIKE ? AND entreno NOT IN ('sin_dato', '')",
+            (f"{hoy}%",),
+        ).fetchall()
+
+    cant_logs, sum_kcal, sum_prot, sum_carbs, sum_grasas = row
+    entrenos_str = ", ".join(e[0] for e in entrenos) if entrenos else "sin registro"
+
+    datos_texto = (
+        f"Fecha: {hoy}\n"
+        f"Registros cargados: {cant_logs}\n"
+        f"Calorías: {sum_kcal} / {KCAL_META} kcal ({sum_kcal - KCAL_META:+d})\n"
+        f"Proteína: {sum_prot} / {PROT_META} g ({sum_prot - PROT_META:+d} g)\n"
+        f"Carbohidratos: {sum_carbs} / {CARBS_META} g ({sum_carbs - CARBS_META:+d} g)\n"
+        f"Grasas: {sum_grasas} / {GRASAS_META} g ({sum_grasas - GRASAS_META:+d} g)\n"
+        f"Entreno: {entrenos_str}"
+    )
+
+    mensaje_ai = generar_mensaje_cierre(datos_texto)
+
     await context.bot.send_message(
         chat_id=ALLOWED_ID,
         text=(
-            f"Check-in {slot}. ¿Qué comiste? Pegá lo de MyFitnessPal, mandá captura "
-            f"o foto + qué entrenaste hoy. Sin excusas."
+            f"📊 Cierre del día ({hoy})\n"
+            f"• Registros: {cant_logs}\n"
+            f"• Kcal: {sum_kcal} / {KCAL_META} ({sum_kcal - KCAL_META:+d})\n"
+            f"• Prot: {sum_prot}g / {PROT_META}g ({sum_prot - PROT_META:+d}g)\n"
+            f"• Carbs: {sum_carbs}g / {CARBS_META}g ({sum_carbs - CARBS_META:+d}g)\n"
+            f"• Grasas: {sum_grasas}g / {GRASAS_META}g ({sum_grasas - GRASAS_META:+d}g)\n"
+            f"• Entreno: {entrenos_str}\n\n"
+            f"{mensaje_ai}"
         ),
     )
-
-
-async def auditoria_nocturna(context: ContextTypes.DEFAULT_TYPE):
-    hoy = datetime.now(TZ).strftime("%Y-%m-%d")
-    ayer = (datetime.now(TZ) - timedelta(days=1)).strftime("%Y-%m-%d")
-
-    with sqlite3.connect(DB_PATH) as conn:
-        logs_hoy = conn.execute("SELECT COUNT(*) FROM logs WHERE fecha LIKE ?", (f"{hoy}%",)).fetchone()[0]
-        logs_ayer = conn.execute("SELECT COUNT(*) FROM logs WHERE fecha LIKE ?", (f"{ayer}%",)).fetchone()[0]
-
-    if logs_hoy == 0 or logs_ayer == 0:
-        await context.bot.send_message(
-            chat_id=ALLOWED_ID,
-            text=(
-                f"Corte de auditoría: hoy tenés {logs_hoy} log(s) y ayer {logs_ayer}. "
-                f"Si skipeás el registro, perdés el control del déficit/recomposición. "
-                f"Meta: {KCAL_META} kcal / {PROT_META}g prot. Cerrá el día aunque sea con aproximación."
-            ),
-        )
 
 
 async def semana(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if update.effective_chat.id != ALLOWED_ID:
         return
+    desde = (datetime.now(TZ) - timedelta(days=7)).strftime("%Y-%m-%d")
     with sqlite3.connect(DB_PATH) as conn:
-        count, avg_kcal, avg_prot = conn.execute("""
-            SELECT COUNT(*), AVG(kcal), AVG(prot)
+        count, avg_kcal, avg_prot, avg_carbs, avg_grasas = conn.execute(
+            """
+            SELECT COUNT(*), AVG(kcal), AVG(prot), AVG(carbs), AVG(grasas)
             FROM logs
-            WHERE kcal IS NOT NULL AND fecha >= datetime('now', '-7 days')
-        """).fetchone()
+            WHERE kcal IS NOT NULL AND fecha >= ?
+            """,
+            (desde,),
+        ).fetchone()
 
     if not count:
         await update.message.reply_text("Sin registros numéricos en los últimos 7 días.")
         return
 
     await update.message.reply_text(
-        f"7 días ({count} logs con kcal):\n"
+        f"Últimos 7 días ({count} registros con kcal):\n"
         f"• Promedio Kcal: {avg_kcal:.0f} (meta {KCAL_META})\n"
-        f"• Promedio Prot: {avg_prot:.0f}g (meta {PROT_META}g)"
+        f"• Prot: {(avg_prot or 0):.0f}g | Carbs: {(avg_carbs or 0):.0f}g | Grasas: {(avg_grasas or 0):.0f}g"
     )
 
 
@@ -176,15 +246,20 @@ if __name__ == "__main__":
     app = ApplicationBuilder().token(TOKEN).build()
 
     jq = app.job_queue
-    for hora, etiqueta in [
-        (time(12, 30, tzinfo=TZ), "mediodía"),
-        (time(17, 0, tzinfo=TZ), "merienda"),
-        (time(21, 30, tzinfo=TZ), "cena"),
-        (time(23, 15, tzinfo=TZ), "cierre"),
-    ]:
-        jq.run_daily(prompt_checkin, time=hora, data=etiqueta)
 
-    jq.run_daily(auditoria_nocturna, time=time(23, 30, tzinfo=TZ))
+    # Mensajes programados (hora Argentina)
+    agenda = [
+        (time(8, 0, tzinfo=TZ), "Buen día! Recordatorio: acordate de arrancar el desayuno SIN azúcares. Cuidá el primer paso del día."),
+        (time(11, 0, tzinfo=TZ), "¿Qué desayunaste? Pasame la captura o los datos de MyFitnessPal."),
+        (time(13, 0, tzinfo=TZ), "¿Qué almorzaste? Mandame captura o texto de MyFitnessPal."),
+        (time(18, 0, tzinfo=TZ), "¿Qué merendaste y si entrenaste hoy? Pasame los datos de MyFitnessPal."),
+        (time(20, 0, tzinfo=TZ), "¿Qué cenaste? Subí la captura o pegá los valores de MyFitnessPal para cerrar el día."),
+    ]
+    for hora, mensaje in agenda:
+        jq.run_daily(prompt_recordatorio, time=hora, data=mensaje)
+
+    # Resumen y evaluación a las 20:30
+    jq.run_daily(resumen_diario, time=time(20, 30, tzinfo=TZ))
 
     app.add_handler(CommandHandler("semana", semana))
     app.add_handler(MessageHandler((filters.TEXT | filters.PHOTO) & ~filters.COMMAND, handle_message))
