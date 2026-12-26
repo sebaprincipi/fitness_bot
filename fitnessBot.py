@@ -186,7 +186,6 @@ def init_db():
         if "creatina" not in cols:
             conn.execute("ALTER TABLE logs ADD COLUMN creatina TEXT DEFAULT 'sin_dato'")
 
-        # Migración única de pesos históricos a medidas si la tabla está vacía
         cnt_medidas = conn.execute("SELECT COUNT(*) FROM medidas").fetchone()[0]
         if cnt_medidas == 0:
             rows_pesos = conn.execute("SELECT fecha, peso_kg, nota FROM pesos ORDER BY id ASC").fetchall()
@@ -252,6 +251,16 @@ def pide_grafico_texto(texto: str) -> bool:
             "evolución de peso",
             "evolucion de cintura",
             "evolución de cintura",
+        )
+    )
+
+
+def pide_rehacer_cierre_texto(texto: str) -> bool:
+    t = texto.lower().strip()
+    return bool(
+        re.search(
+            r"\b(cierre|resumen)\b.*\b(nuevo|otra vez|rehacer|de nuevo|todo)\b",
+            t,
         )
     )
 
@@ -342,7 +351,6 @@ def generar_grafico_medidas_png() -> BytesIO | None:
     fig, axes = plt.subplots(2, 1, figsize=(8, 6), sharex=False)
     fig.patch.set_facecolor("#111318")
 
-    # Gráfico de peso
     ax_p = axes[0]
     ax_p.set_facecolor("#181b22")
     if pesos_rows:
@@ -357,7 +365,6 @@ def generar_grafico_medidas_png() -> BytesIO | None:
     ax_p.tick_params(colors="#c7d0dc")
     ax_p.grid(True, linestyle="--", alpha=0.25)
 
-    # Gráfico de cintura
     ax_c = axes[1]
     ax_c.set_facecolor("#181b22")
     if cintura_rows:
@@ -518,6 +525,66 @@ def generar_mensaje_cierre(hoy_data: dict, ayer_data: dict, es_finde: bool) -> s
         return "Día imperfecto, y está bien: lo importante es no soltar el hilo y volver a tu plan mañana."
 
 
+async def _enviar_cierre_fecha(bot, fecha_str: str, pedir_pantalla: bool = False):
+    fecha_dt = datetime.strptime(fecha_str, "%Y-%m-%d").replace(tzinfo=TZ)
+    ayer_str = (fecha_dt - timedelta(days=1)).strftime("%Y-%m-%d")
+    es_finde = fecha_dt.weekday() in (4, 5, 6)
+
+    hoy_data = obtener_resumen_dia(fecha_str)
+    ayer_data = obtener_resumen_dia(ayer_str)
+    ultimo_peso, fecha_peso, delta_peso = obtener_ultimo_peso()
+    ultima_cintura, fecha_cintura, delta_cintura = obtener_ultima_cintura()
+    mensaje_ai = generar_mensaje_cierre(hoy_data, ayer_data, es_finde)
+
+    peso_linea = ""
+    if ultimo_peso is not None:
+        delta_txt = f" ({delta_peso:+.1f} kg vs. anterior)" if delta_peso is not None else ""
+        peso_linea = f"\n• Último peso: {ultimo_peso:.1f} kg ({fecha_peso}){delta_txt}"
+
+    cintura_linea = ""
+    if ultima_cintura is not None:
+        delta_c_txt = f" ({delta_cintura:+.1f} cm vs. anterior)" if delta_cintura is not None else ""
+        cintura_linea = f"\n• Última cintura: {ultima_cintura:.1f} cm ({fecha_cintura}){delta_c_txt}"
+
+    pantalla_linea = ""
+    if hoy_data["pantalla_h"] is not None:
+        pantalla_linea = f"\n• Pantalla registrada hoy: {hoy_data['pantalla_h']:.1f} h"
+
+    fuente_txt = "total_dia MFP" if hoy_data["uso_total_dia"] else "suma de comidas"
+
+    if hoy_data["estado_creatina"] == "si":
+        creatina_linea = "\n💊 Creatina: tomada hoy."
+    else:
+        creatina_linea = "\n💊 Recordatorio: si hoy todavía no tomaste creatina, tomala ahora (si ya la tomaste, avisame)."
+
+    extra_pantalla = ""
+    if pedir_pantalla:
+        ESPERANDO_PANTALLA_CHAT_IDS.add(ALLOWED_ID)
+        extra_pantalla = (
+            "\n\n📱 ¿Cuántas horas usaste el celular hoy? Respondeme con el número (ej: 1.4).\n"
+            "🌙 Dejá el celu lejos esta noche para no tentarte."
+        )
+
+    await bot.send_message(
+        chat_id=ALLOWED_ID,
+        text=(
+            f"📊 Cierre del día ({fecha_str} · {fuente_txt})\n"
+            f"• Registros: {hoy_data['cant_logs']}\n"
+            f"• Kcal: {hoy_data['kcal']} (meta {METAS['kcal_min']}–{METAS['kcal_max']})\n"
+            f"• Prot: {hoy_data['prot']}g / {METAS['prot_meta']}g ({hoy_data['prot'] - METAS['prot_meta']:+d}g)\n"
+            f"• Carbs: {hoy_data['carbs']}g / {METAS['carbs_meta']}g ({hoy_data['carbs'] - METAS['carbs_meta']:+d}g)\n"
+            f"• Grasas: {hoy_data['grasas']}g (meta {METAS['grasas_min']}–{METAS['grasas_max']}g)\n"
+            f"• Entreno: {hoy_data['entrenos']} | Azúcar desayuno: {hoy_data['estado_azucar']}"
+            f"{peso_linea}"
+            f"{cintura_linea}"
+            f"{pantalla_linea}\n\n"
+            f"{mensaje_ai}"
+            f"{creatina_linea}"
+            f"{extra_pantalla}"
+        ),
+    )
+
+
 async def procesar_lote(msg, textos: list[str], fotos_bytes: list[bytes]):
     try:
         data = analizar_con_gemini(textos, fotos_bytes)
@@ -541,6 +608,9 @@ async def procesar_lote(msg, textos: list[str], fotos_bytes: list[bytes]):
 
     peso_val = float(peso_kg) if (peso_kg is not None and 40 <= float(peso_kg) <= 200) else None
     cintura_val = float(cintura_cm) if (cintura_cm is not None and 45 <= float(cintura_cm) <= 180) else None
+
+    texto_unido = " ".join(t for t in textos if t).strip()
+    horas_pantalla = parsear_horas_pantalla(texto_unido, esperando=False) if texto_unido else None
 
     tiene_comida = (
         any(v is not None for v in (kcal, prot, carbs, grasas))
@@ -573,6 +643,12 @@ async def procesar_lote(msg, textos: list[str], fotos_bytes: list[bytes]):
                     "INSERT INTO pesos (fecha, peso_kg, nota) VALUES (?, ?, ?)",
                     (ahora, peso_val, data.get("resumen_corto", "")),
                 )
+        if horas_pantalla is not None:
+            conn.execute(
+                "INSERT INTO pantalla (fecha, horas, nota) VALUES (?, ?, ?)",
+                (ahora, horas_pantalla, texto_unido),
+            )
+            ESPERANDO_PANTALLA_CHAT_IDS.discard(ALLOWED_ID)
 
     lineas = []
     if tiene_comida or fotos_bytes:
@@ -596,19 +672,12 @@ async def procesar_lote(msg, textos: list[str], fotos_bytes: list[bytes]):
         lineas.append(f"• Peso anotado: {peso_val:.1f} kg")
     if cintura_val is not None:
         lineas.append(f"• Cintura anotada: {cintura_val:.1f} cm")
-    feedback = data.get("feedback")
-    if feedback:
-        frases_feedback = re.split(r"(?<=[.!?])\s+|\n+", str(feedback).strip())
-        lineas.extend(f"• {frase}" for frase in frases_feedback if frase.strip())
+    if horas_pantalla is not None:
+        lineas.append(f"• {feedback_pantalla(horas_pantalla)}")
+    if data.get("feedback"):
+        lineas.append(f"• {data['feedback']}")
 
-    lineas.extend(
-        (
-            "",
-            "Recordatorios:",
-            f"📱 Tratá de usar el celu menos de {METAS['pantalla_meta_h']:.1f} h hoy.",
-            "💧 Acordate de tomar agua a lo largo del día.",
-        )
-    )
+    lineas.append(f"📱 Recordatorio: tratá de usar el celu menos de {METAS['pantalla_meta_h']:.1f} h hoy.")
 
     await msg.reply_text("\n".join(lineas) if lineas else "Anotado.")
 
@@ -638,12 +707,15 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not texto and not img_bytes:
         return
 
-    # Gráfico bajo demanda por texto explícito
     if texto and not img_bytes and not msg.media_group_id and pide_grafico_texto(texto):
         await grafico_cmd(update, context)
         return
 
-    # Interceptar reporte de horas de pantalla cuando no hay foto
+    if texto and not img_bytes and not msg.media_group_id and pide_rehacer_cierre_texto(texto):
+        hoy_str = datetime.now(TZ).strftime("%Y-%m-%d")
+        await _enviar_cierre_fecha(context.bot, hoy_str, pedir_pantalla=False)
+        return
+
     if texto and not img_bytes and not msg.media_group_id:
         esperando = ALLOWED_ID in ESPERANDO_PANTALLA_CHAT_IDS
         horas = parsear_horas_pantalla(texto, esperando)
@@ -693,59 +765,15 @@ async def prompt_recordatorio(context: ContextTypes.DEFAULT_TYPE):
 
 
 async def resumen_diario(context: ContextTypes.DEFAULT_TYPE):
-    ahora = datetime.now(TZ)
-    hoy_str = ahora.strftime("%Y-%m-%d")
-    ayer_str = (ahora - timedelta(days=1)).strftime("%Y-%m-%d")
-    es_finde = ahora.weekday() in (4, 5, 6)
+    hoy_str = datetime.now(TZ).strftime("%Y-%m-%d")
+    await _enviar_cierre_fecha(context.bot, hoy_str, pedir_pantalla=True)
 
-    hoy_data = obtener_resumen_dia(hoy_str)
-    ayer_data = obtener_resumen_dia(ayer_str)
-    ultimo_peso, fecha_peso, delta_peso = obtener_ultimo_peso()
-    ultima_cintura, fecha_cintura, delta_cintura = obtener_ultima_cintura()
-    mensaje_ai = generar_mensaje_cierre(hoy_data, ayer_data, es_finde)
 
-    peso_linea = ""
-    if ultimo_peso is not None:
-        delta_txt = f" ({delta_peso:+.1f} kg vs. anterior)" if delta_peso is not None else ""
-        peso_linea = f"\n• Último peso: {ultimo_peso:.1f} kg ({fecha_peso}){delta_txt}"
-
-    cintura_linea = ""
-    if ultima_cintura is not None:
-        delta_c_txt = f" ({delta_cintura:+.1f} cm vs. anterior)" if delta_cintura is not None else ""
-        cintura_linea = f"\n• Última cintura: {ultima_cintura:.1f} cm ({fecha_cintura}){delta_c_txt}"
-
-    pantalla_linea = ""
-    if hoy_data["pantalla_h"] is not None:
-        pantalla_linea = f"\n• Pantalla registrada hoy: {hoy_data['pantalla_h']:.1f} h"
-
-    fuente_txt = "total_dia MFP" if hoy_data["uso_total_dia"] else "suma de comidas"
-
-    if hoy_data["estado_creatina"] == "si":
-        creatina_linea = "\n💊 Creatina: tomada hoy."
-    else:
-        creatina_linea = "\n💊 Recordatorio: si hoy todavía no tomaste creatina, tomala ahora (si ya la tomaste, avisame)."
-
-    ESPERANDO_PANTALLA_CHAT_IDS.add(ALLOWED_ID)
-
-    await context.bot.send_message(
-        chat_id=ALLOWED_ID,
-        text=(
-            f"📊 Cierre del día ({hoy_str} · {fuente_txt})\n"
-            f"• Registros: {hoy_data['cant_logs']}\n"
-            f"• Kcal: {hoy_data['kcal']} (meta {METAS['kcal_min']}–{METAS['kcal_max']})\n"
-            f"• Prot: {hoy_data['prot']}g / {METAS['prot_meta']}g ({hoy_data['prot'] - METAS['prot_meta']:+d}g)\n"
-            f"• Carbs: {hoy_data['carbs']}g / {METAS['carbs_meta']}g ({hoy_data['carbs'] - METAS['carbs_meta']:+d}g)\n"
-            f"• Grasas: {hoy_data['grasas']}g (meta {METAS['grasas_min']}–{METAS['grasas_max']}g)\n"
-            f"• Entreno: {hoy_data['entrenos']} | Azúcar desayuno: {hoy_data['estado_azucar']}"
-            f"{peso_linea}"
-            f"{cintura_linea}"
-            f"{pantalla_linea}\n\n"
-            f"{mensaje_ai}"
-            f"{creatina_linea}\n\n"
-            f"📱 ¿Cuántas horas usaste el celular hoy? Respondeme con el número (ej: 1.4).\n"
-            "🌙 Dejá el celu lejos esta noche para no tentarte."
-        ),
-    )
+async def cierre_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if update.effective_chat.id != ALLOWED_ID:
+        return
+    fecha_str = context.args[0] if context.args else datetime.now(TZ).strftime("%Y-%m-%d")
+    await _enviar_cierre_fecha(context.bot, fecha_str, pedir_pantalla=False)
 
 
 async def grafico_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -879,6 +907,8 @@ if __name__ == "__main__":
 
     jq.run_daily(resumen_diario, time=time(20, 30, tzinfo=TZ))
 
+    app.add_handler(CommandHandler("cierre", cierre_cmd))
+    app.add_handler(CommandHandler("resumen", cierre_cmd))
     app.add_handler(CommandHandler("semana", semana))
     app.add_handler(CommandHandler("peso", peso_cmd))
     app.add_handler(CommandHandler("grafico", grafico_cmd))
