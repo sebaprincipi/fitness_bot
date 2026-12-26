@@ -1,6 +1,7 @@
 import asyncio
 import json
 import os
+import re
 import sqlite3
 from collections import defaultdict
 from datetime import datetime, time, timedelta
@@ -39,7 +40,16 @@ def cargar_metas(path: Path) -> dict:
             "Creá metas.json o configurá METAS_PATH."
         )
     data = json.loads(path.read_text(encoding="utf-8"))
-    requeridas = ("kcal_meta", "kcal_tol", "prot_meta", "prot_tol", "grasas_meta", "grasas_tol", "carbs_meta", "carbs_tol")
+    requeridas = (
+        "kcal_meta",
+        "kcal_tol",
+        "prot_meta",
+        "prot_tol",
+        "grasas_meta",
+        "grasas_tol",
+        "carbs_meta",
+        "carbs_tol",
+    )
     faltantes = [k for k in requeridas if k not in data]
     if faltantes:
         raise RuntimeError(f"Faltan claves en {path}: {', '.join(faltantes)}")
@@ -62,6 +72,8 @@ def cargar_metas(path: Path) -> dict:
         "grasas_max": grasas_meta + grasas_tol,
         "carbs_meta": int(data["carbs_meta"]),
         "carbs_tol": int(data["carbs_tol"]),
+        "pantalla_meta_h": float(data.get("pantalla_meta_h", 1.5)),
+        "pantalla_ok_h": float(data.get("pantalla_ok_h", 2.5)),
     }
 
 
@@ -73,9 +85,10 @@ if not GEMINI_API_KEY:
 client = genai.Client(api_key=GEMINI_API_KEY)
 
 MEDIA_GROUPS: dict[str, dict] = defaultdict(lambda: {"fotos": [], "textos": [], "task": None, "msg": None})
+ESPERANDO_PANTALLA_CHAT_IDS: set[int] = set()
 
 SCHEMA_PROMPT = """
-Sos un mentor y amigo cercano de nutrición: cálido, claro, firme en los hechos y sin sermones.
+Sos un mentor y amigo cercano de coaching integral: cálido, claro, firme en los hechos y sin sermones.
 Extraé datos de un mensaje del usuario (puede ser un volcado "todo junto" del día, texto libre,
 captura(s) de MyFitnessPal o una mezcla de foto + caption).
 
@@ -84,9 +97,9 @@ Reglas importantes para MyFitnessPal y volcados:
 - Si solo hay una comida puntual (ej. Desayuno, Almuerzo, Cena, Merienda), "tipo" es "comida".
 - Si llegan varias imágenes juntas y una es el total diario y otras son comidas, priorizá los valores del total diario para no duplicar.
 - Si los macros están en PORCENTAJES (%) y no en gramos, calculá los gramos usando las kcal:
-  * Carbohidratos (C): round((kcal * %C / 100) / 4)
-  * Proteínas (P): round((kcal * %P / 100) / 4)
-  * Grasas (G o a veces "V" por error de traducción en MFP): round((kcal * %G / 100) / 9)
+  - Carbohidratos (C): round((kcal * %C / 100) / 4)
+  - Proteínas (P): round((kcal * %P / 100) / 4)
+  - Grasas (G o a veces "V" por error de traducción en MFP): round((kcal * %G / 100) / 9)
 - NO inventes números exactos si es solo una foto de un plato sin valores de MFP.
 - Si el usuario menciona su peso corporal en kg (ej. "peso 76.5" o "76.8 hoy"), devolvelo en "peso_kg". Si no, null.
 - Si menciona que tomó creatina (o suplementos que incluyen creatina), poné "creatina": "si"; si dice que no la tomó, "no"; si no dice nada, "sin_dato".
@@ -136,6 +149,14 @@ def init_db():
                 nota TEXT
             )
         """)
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS pantalla (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                fecha TEXT NOT NULL,
+                horas REAL NOT NULL,
+                nota TEXT
+            )
+        """)
         cols = {row[1] for row in conn.execute("PRAGMA table_info(logs)").fetchall()}
         if "tipo" not in cols:
             conn.execute("ALTER TABLE logs ADD COLUMN tipo TEXT DEFAULT 'comida'")
@@ -147,6 +168,54 @@ def init_db():
             conn.execute("ALTER TABLE logs ADD COLUMN azucar_desayuno TEXT DEFAULT 'sin_dato'")
         if "creatina" not in cols:
             conn.execute("ALTER TABLE logs ADD COLUMN creatina TEXT DEFAULT 'sin_dato'")
+
+
+def parsear_horas_pantalla(texto: str, esperando: bool) -> float | None:
+    t = texto.lower().strip().replace(",", ".")
+    # Evitar confundir con peso corporal explícito
+    if "kg" in t or "peso" in t:
+        return None
+
+    m_expl = re.search(
+        r"(?:pantalla|celu|celular|telefono|teléfono|screen|uso|estuve)\s*(?:de\s*)?(\d+(?:\.\d+)?)\s*(?:h|hs|horas|hora)?",
+        t,
+    )
+    if m_expl:
+        val = float(m_expl.group(1))
+        return val if 0 <= val <= 24 else None
+
+    m_hs = re.search(r"\b(\d+(?:\.\d+)?)\s*(?:h|hs|horas|hora)\b", t)
+    if m_hs and any(k in t for k in ("pantalla", "celu", "celular", "screen", "uso", "hoy")):
+        val = float(m_hs.group(1))
+        return val if 0 <= val <= 24 else None
+
+    if esperando:
+        m_num = re.fullmatch(r"(\d+(?:\.\d+)?)\s*(?:h|hs|horas|hora)?", t)
+        if m_num:
+            val = float(m_num.group(1))
+            return val if 0 <= val <= 24 else None
+
+    return None
+
+
+def feedback_pantalla(horas: float) -> str:
+    meta = METAS["pantalla_meta_h"]
+    ok = METAS["pantalla_ok_h"]
+    if horas < meta:
+        return (
+            f"Tremendo: {horas:.1f} h de celu (debajo de {meta:.1f} h). "
+            "Así se construye criterio real, no en automático."
+        )
+    if horas < ok:
+        return (
+            f"Estuvo bien: {horas:.1f} h de celu (dentro de < {ok:.1f} h). "
+            "Mañana intentá bajarlo un poco más para acercarte a tu piso de 1.5 h."
+        )
+    return (
+        f"{horas:.1f} h de celu hoy: te pasaste de {ok:.1f} h. "
+        "Acordate de tu objetivo de este año de llevar una vida más real y analógica: "
+        "menos scroll, más cuerpo, calle, libros o música."
+    )
 
 
 def analizar_con_gemini(textos: list[str], fotos_bytes: list[bytes]) -> dict:
@@ -226,6 +295,11 @@ def obtener_resumen_dia(fecha_str: str) -> dict:
             (f"{fecha_str}%",),
         ).fetchall()
 
+        pantalla_row = conn.execute(
+            "SELECT horas FROM pantalla WHERE fecha LIKE ? ORDER BY id DESC LIMIT 1",
+            (f"{fecha_str}%",),
+        ).fetchone()
+
     lista_az = [a[0] for a in azucares]
     if "con_azucar" in lista_az:
         estado_azucar = "con_azucar"
@@ -258,6 +332,7 @@ def obtener_resumen_dia(fecha_str: str) -> dict:
         "entrenos": ", ".join(e[0] for e in entrenos) if entrenos else "sin registro",
         "estado_azucar": estado_azucar,
         "estado_creatina": estado_creatina,
+        "pantalla_h": pantalla_row[0] if pantalla_row else None,
         "cumplio_kcal": cumplio_kcal,
         "cumplio_prot": cumplio_prot,
         "cumplio_grasas": cumplio_grasas,
@@ -266,6 +341,7 @@ def obtener_resumen_dia(fecha_str: str) -> dict:
 
 
 def generar_mensaje_cierre(hoy_data: dict, ayer_data: dict, es_finde: bool) -> str:
+    pantalla_txt = f"{hoy_data['pantalla_h']:.1f}h" if hoy_data["pantalla_h"] is not None else "sin_dato"
     contexto = (
         f"HOY ({hoy_data['fecha']}): logs={hoy_data['cant_logs']}, "
         f"fuente_total={'total_dia_mfp' if hoy_data['uso_total_dia'] else 'suma_comidas'}, "
@@ -274,7 +350,8 @@ def generar_mensaje_cierre(hoy_data: dict, ayer_data: dict, es_finde: bool) -> s
         f"carbs={hoy_data['carbs']}/{METAS['carbs_meta']}g, "
         f"grasas={hoy_data['grasas']}g (meta {METAS['grasas_min']}-{METAS['grasas_max']}g), "
         f"entreno={hoy_data['entrenos']}, desayuno_azucar={hoy_data['estado_azucar']}, "
-        f"creatina={hoy_data['estado_creatina']}, cumplio_objetivo={hoy_data['cumplio_objetivo']}\n"
+        f"creatina={hoy_data['estado_creatina']}, pantalla={pantalla_txt}, "
+        f"cumplio_objetivo={hoy_data['cumplio_objetivo']}\n"
         f"AYER ({ayer_data['fecha']}): logs={ayer_data['cant_logs']}, "
         f"kcal={ayer_data['kcal']} (meta {METAS['kcal_min']}-{METAS['kcal_max']}), "
         f"prot={ayer_data['prot']}/{METAS['prot_meta']}g, "
@@ -374,6 +451,8 @@ async def procesar_lote(msg, textos: list[str], fotos_bytes: list[bytes]):
     if data.get("feedback"):
         lineas.append(f"• {data['feedback']}")
 
+    lineas.append(f"📱 Recordatorio: tratá de usar el celu menos de {METAS['pantalla_meta_h']:.1f} h hoy.")
+
     await msg.reply_text("\n".join(lineas) if lineas else "Anotado.")
 
 
@@ -401,6 +480,21 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     if not texto and not img_bytes:
         return
+
+    # Interceptar reporte de horas de pantalla cuando no hay foto
+    if texto and not img_bytes and not msg.media_group_id:
+        esperando = ALLOWED_ID in ESPERANDO_PANTALLA_CHAT_IDS
+        horas = parsear_horas_pantalla(texto, esperando)
+        if horas is not None:
+            ahora = datetime.now(TZ).strftime("%Y-%m-%d %H:%M")
+            with sqlite3.connect(DB_PATH) as conn:
+                conn.execute(
+                    "INSERT INTO pantalla (fecha, horas, nota) VALUES (?, ?, ?)",
+                    (ahora, horas, texto),
+                )
+            ESPERANDO_PANTALLA_CHAT_IDS.discard(ALLOWED_ID)
+            await msg.reply_text(feedback_pantalla(horas))
+            return
 
     if msg.media_group_id:
         gid = msg.media_group_id
@@ -446,12 +540,18 @@ async def resumen_diario(context: ContextTypes.DEFAULT_TYPE):
         delta_txt = f" ({delta_peso:+.1f} kg vs. anterior)" if delta_peso is not None else ""
         peso_linea = f"\n• Último peso: {ultimo_peso:.1f} kg ({fecha_peso}){delta_txt}"
 
+    pantalla_linea = ""
+    if hoy_data["pantalla_h"] is not None:
+        pantalla_linea = f"\n• Pantalla registrada hoy: {hoy_data['pantalla_h']:.1f} h"
+
     fuente_txt = "total_dia MFP" if hoy_data["uso_total_dia"] else "suma de comidas"
 
     if hoy_data["estado_creatina"] == "si":
         creatina_linea = "\n💊 Creatina: tomada hoy."
     else:
         creatina_linea = "\n💊 Recordatorio: si hoy todavía no tomaste creatina, tomala ahora (si ya la tomaste, avisame)."
+
+    ESPERANDO_PANTALLA_CHAT_IDS.add(ALLOWED_ID)
 
     await context.bot.send_message(
         chat_id=ALLOWED_ID,
@@ -463,9 +563,12 @@ async def resumen_diario(context: ContextTypes.DEFAULT_TYPE):
             f"• Carbs: {hoy_data['carbs']}g / {METAS['carbs_meta']}g ({hoy_data['carbs'] - METAS['carbs_meta']:+d}g)\n"
             f"• Grasas: {hoy_data['grasas']}g (meta {METAS['grasas_min']}–{METAS['grasas_max']}g)\n"
             f"• Entreno: {hoy_data['entrenos']} | Azúcar desayuno: {hoy_data['estado_azucar']}"
-            f"{peso_linea}\n\n"
+            f"{peso_linea}"
+            f"{pantalla_linea}\n\n"
             f"{mensaje_ai}"
-            f"{creatina_linea}"
+            f"{creatina_linea}\n\n"
+            f"📱 ¿Cuántas horas usaste el celular hoy? Respondeme con el número (ej: 1.4).\n"
+            "🌙 Dejá el celu lejos esta noche para no tentarte."
         ),
     )
 
@@ -483,15 +586,21 @@ async def semana(update: Update, context: ContextTypes.DEFAULT_TYPE):
             """,
             (desde,),
         ).fetchone()
+        avg_pantalla = conn.execute(
+            "SELECT AVG(horas) FROM pantalla WHERE fecha >= ?",
+            (desde,),
+        ).fetchone()[0]
 
     if not count:
         await update.message.reply_text("Todavía no hay registros numéricos de comidas en los últimos 7 días.")
         return
 
+    pantalla_txt = f"\n• Promedio pantalla: {avg_pantalla:.1f} h" if avg_pantalla is not None else ""
     await update.message.reply_text(
         f"Últimos 7 días ({count} registros con kcal):\n"
         f"• Promedio Kcal: {avg_kcal:.0f} (meta {METAS['kcal_min']}–{METAS['kcal_max']})\n"
         f"• Prot: {(avg_prot or 0):.0f}g | Carbs: {(avg_carbs or 0):.0f}g | Grasas: {(avg_grasas or 0):.0f}g"
+        f"{pantalla_txt}"
     )
 
 
@@ -525,6 +634,13 @@ async def borrar_ultimo(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 return
             conn.execute("DELETE FROM pesos WHERE id = ?", (row[0],))
             await update.message.reply_text(f"Borré el último peso ({row[2]:.1f} kg · {row[1][:10]}).")
+        elif objetivo == "pantalla":
+            row = conn.execute("SELECT id, fecha, horas FROM pantalla ORDER BY id DESC LIMIT 1").fetchone()
+            if not row:
+                await update.message.reply_text("No hay registros de pantalla para borrar.")
+                return
+            conn.execute("DELETE FROM pantalla WHERE id = ?", (row[0],))
+            await update.message.reply_text(f"Borré el último registro de pantalla ({row[2]:.1f} h · {row[1][:10]}).")
         else:
             row = conn.execute("SELECT id, fecha, tipo, kcal, nota FROM logs ORDER BY id DESC LIMIT 1").fetchone()
             if not row:
