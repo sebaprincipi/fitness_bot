@@ -1,39 +1,61 @@
 @echo off
-title Actualizador de Codigo - Highlights
+setlocal
+title Actualizador de codigo - BotFit
 color 0A
 
-echo ==========================================
-echo 0. Reparando y limpiando referencias de Git...
-echo ==========================================
-rem Elimina desktop.ini recursivamente dentro de .git y en la carpeta raiz
-del /f /q /s /a:h .git\desktop.ini >nul 2>&1
-del /f /q /a:h desktop.ini >nul 2>&1
+cd /d "%~dp0"
+if errorlevel 1 (
+    echo No se pudo abrir la carpeta del proyecto.
+    goto error
+)
 
-rem Empaqueta y remueve referencias huérfanas
-call git pack-refs --all --prune >nul 2>&1
+echo ==========================================
+echo Actualizando BotFit en GitHub...
+echo ==========================================
 
-echo.
-echo ==========================================
-echo 1. Guardando cambios locales...
-echo ==========================================
-rem Usa -A para rastrear agregados, cambios y eliminaciones
+git rev-parse --is-inside-work-tree >nul 2>&1
+if errorlevel 1 (
+    echo Esta carpeta no es un repositorio Git.
+    goto error
+)
+
 git add -A
-git commit -m "Actualizacion de codigo: %date% %time%"
+if errorlevel 1 (
+    echo No se pudieron preparar los cambios.
+    goto error
+)
 
-echo.
-echo ==========================================
-echo 2. Sincronizando con GitHub...
-echo ==========================================
-git pull origin main --rebase
+git diff --cached --quiet
+if errorlevel 1 (
+    git commit -m "Actualizacion de BotFit: %date% %time%"
+    if errorlevel 1 (
+        echo No se pudieron guardar los cambios en un commit.
+        goto error
+    )
+) else (
+    echo No hay cambios locales para guardar.
+)
 
-echo.
-echo ==========================================
-echo 3. Subiendo a GitHub...
-echo ==========================================
+git pull --rebase origin main
+if errorlevel 1 (
+    echo No se pudo sincronizar con origin/main.
+    echo Revisa si hay conflictos antes de volver a ejecutar este archivo.
+    goto error
+)
+
 git push origin main
+if errorlevel 1 (
+    echo No se pudieron subir los cambios a GitHub.
+    goto error
+)
 
 echo.
-echo ==========================================
-echo  Codigo actualizado con exito.
-echo ==========================================
+echo BotFit se actualizo correctamente en GitHub.
 pause
+exit /b 0
+
+:error
+echo.
+echo La actualizacion no se completo.
+pause
+exit /b 1

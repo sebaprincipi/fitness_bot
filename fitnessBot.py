@@ -596,10 +596,19 @@ async def procesar_lote(msg, textos: list[str], fotos_bytes: list[bytes]):
         lineas.append(f"• Peso anotado: {peso_val:.1f} kg")
     if cintura_val is not None:
         lineas.append(f"• Cintura anotada: {cintura_val:.1f} cm")
-    if data.get("feedback"):
-        lineas.append(f"• {data['feedback']}")
+    feedback = data.get("feedback")
+    if feedback:
+        frases_feedback = re.split(r"(?<=[.!?])\s+|\n+", str(feedback).strip())
+        lineas.extend(f"• {frase}" for frase in frases_feedback if frase.strip())
 
-    lineas.append(f"📱 Recordatorio: tratá de usar el celu menos de {METAS['pantalla_meta_h']:.1f} h hoy.")
+    lineas.extend(
+        (
+            "",
+            "Recordatorios:",
+            f"📱 Tratá de usar el celu menos de {METAS['pantalla_meta_h']:.1f} h hoy.",
+            "💧 Acordate de tomar agua a lo largo del día.",
+        )
+    )
 
     await msg.reply_text("\n".join(lineas) if lineas else "Anotado.")
 
