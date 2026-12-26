@@ -1,0 +1,10 @@
+{
+  "kcal_meta": 1825,
+  "kcal_tol": 25,
+  "prot_meta": 160,
+  "prot_tol": 10,
+  "grasas_meta": 60,
+  "grasas_tol": 5,
+  "carbs_meta": 155,
+  "carbs_tol": 15
+}

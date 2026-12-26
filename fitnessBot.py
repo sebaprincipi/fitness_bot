@@ -1,8 +1,11 @@
+import asyncio
 import json
 import os
 import sqlite3
+from collections import defaultdict
 from datetime import datetime, time, timedelta
 from io import BytesIO
+from pathlib import Path
 from zoneinfo import ZoneInfo
 
 from dotenv import load_dotenv
@@ -18,33 +21,79 @@ TOKEN = os.getenv("TELEGRAM_TOKEN")
 ALLOWED_ID = int(os.getenv("ALLOWED_CHAT_ID"))
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
 
-# Metas diarias actualizadas
-KCAL_MIN = int(os.getenv("KCAL_MIN", "1800"))
-KCAL_MAX = int(os.getenv("KCAL_MAX", "1850"))
-KCAL_META = int(os.getenv("KCAL_META", "1825"))
-PROT_META = int(os.getenv("PROT_META", "160"))
-GRASAS_MIN = int(os.getenv("GRASAS_MIN", "55"))
-GRASAS_MAX = int(os.getenv("GRASAS_MAX", "65"))
-GRASAS_META = int(os.getenv("GRASAS_META", "60"))
-CARBS_META = int(os.getenv("CARBS_META", "155"))
-
+MODEL_NAME = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite")
+MODO_RECORDATORIOS = os.getenv("MODO_RECORDATORIOS", "completo").lower()  # "completo" | "noche"
 TZ = ZoneInfo(os.getenv("TZ", "America/Argentina/Buenos_Aires"))
 DB_PATH = os.getenv("DB_PATH", "/data/nutri.db" if os.path.exists("/data") else "nutri.db")
+
+METAS_PATH = Path(
+    os.getenv("METAS_PATH")
+    or ("/data/metas.json" if Path("/data/metas.json").exists() else "metas.json")
+)
+
+
+def cargar_metas(path: Path) -> dict:
+    if not path.exists():
+        raise RuntimeError(
+            f"No encontré el archivo de metas en '{path}'. "
+            "Creá metas.json o configurá METAS_PATH."
+        )
+    data = json.loads(path.read_text(encoding="utf-8"))
+    requeridas = ("kcal_meta", "kcal_tol", "prot_meta", "prot_tol", "grasas_meta", "grasas_tol", "carbs_meta", "carbs_tol")
+    faltantes = [k for k in requeridas if k not in data]
+    if faltantes:
+        raise RuntimeError(f"Faltan claves en {path}: {', '.join(faltantes)}")
+
+    kcal_meta = int(data["kcal_meta"])
+    kcal_tol = int(data["kcal_tol"])
+    grasas_meta = int(data["grasas_meta"])
+    grasas_tol = int(data["grasas_tol"])
+
+    return {
+        "kcal_meta": kcal_meta,
+        "kcal_tol": kcal_tol,
+        "kcal_min": kcal_meta - kcal_tol,
+        "kcal_max": kcal_meta + kcal_tol,
+        "prot_meta": int(data["prot_meta"]),
+        "prot_tol": int(data["prot_tol"]),
+        "grasas_meta": grasas_meta,
+        "grasas_tol": grasas_tol,
+        "grasas_min": grasas_meta - grasas_tol,
+        "grasas_max": grasas_meta + grasas_tol,
+        "carbs_meta": int(data["carbs_meta"]),
+        "carbs_tol": int(data["carbs_tol"]),
+    }
+
+
+METAS = cargar_metas(METAS_PATH)
 
 if not GEMINI_API_KEY:
     raise RuntimeError("Falta GEMINI_API_KEY en las variables de entorno.")
 
 client = genai.Client(api_key=GEMINI_API_KEY)
 
+MEDIA_GROUPS: dict[str, dict] = defaultdict(lambda: {"fotos": [], "textos": [], "task": None, "update": None})
+
 SCHEMA_PROMPT = """
 Sos un mentor y amigo cercano de nutrición: cálido, claro, firme en los hechos y sin sermones.
-Extraé datos de un mensaje del usuario (texto copiado de MyFitnessPal, captura de MFP o relato libre).
-Si hay datos de MyFitnessPal (texto o captura), leé exactamente calorías, proteínas, carbohidratos y grasas.
-NO inventes números exactos si es solo una foto sin valores de MFP.
-Si el usuario menciona su peso corporal en kg (ej. "peso 76.5" o "77 kg"), devolvelo en "peso_kg". Si no lo menciona, devolvé null.
+Extraé datos de un mensaje del usuario (puede ser un volcado "todo junto" del día, texto libre,
+captura(s) de MyFitnessPal o una mezcla de foto + caption).
+
+Reglas importantes para MyFitnessPal y volcados:
+- Si hay un resumen total del día (ej. "Calorías: X / Meta" + barra de macros, o el usuario aclara "todo el día" / "cierre"), "tipo" es "total_dia".
+- Si solo hay una comida puntual (ej. Desayuno, Almuerzo, Cena, Merienda), "tipo" es "comida".
+- Si llegan varias imágenes juntas y una es el total diario y otras son comidas, priorizá los valores del total diario para no duplicar.
+- Si los macros están en PORCENTAJES (%) y no en gramos, calculá los gramos usando las kcal:
+  * Carbohidratos (C): round((kcal * %C / 100) / 4)
+  * Proteínas (P): round((kcal * %P / 100) / 4)
+  * Grasas (G o a veces "V" por error de traducción en MFP): round((kcal * %G / 100) / 9)
+- NO inventes números exactos si es solo una foto de un plato sin valores de MFP.
+- Si el usuario menciona su peso corporal en kg (ej. "peso 76.5" o "76.8 hoy"), devolvelo en "peso_kg". Si no, null.
+- Si menciona que tomó creatina (o suplementos que incluyen creatina), poné "creatina": "si"; si dice que no la tomó, "no"; si no dice nada, "sin_dato".
 
 Devolvé ÚNICAMENTE un JSON válido con este esquema:
 {
+  "tipo": "comida|total_dia",
   "tiene_numeros_mfp": true/false,
   "kcal": int_o_null,
   "prot_g": int_o_null,
@@ -53,6 +102,7 @@ Devolvé ÚNICAMENTE un JSON válido con este esquema:
   "peso_kg": float_o_null,
   "entreno": "fuerza|run|descanso|sin_dato",
   "azucar_desayuno": "sin_azucar|con_azucar|sin_dato",
+  "creatina": "si|no|sin_dato",
   "resumen_corto": "string",
   "feedback": "1 o 2 oraciones amables, prácticas y realistas, sin optimismo vacío"
 }
@@ -66,12 +116,14 @@ def init_db():
             CREATE TABLE IF NOT EXISTS logs (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 fecha TEXT NOT NULL,
+                tipo TEXT DEFAULT 'comida',
                 kcal INTEGER,
                 prot INTEGER,
                 carbs INTEGER,
                 grasas INTEGER,
                 entreno TEXT NOT NULL,
                 azucar_desayuno TEXT DEFAULT 'sin_dato',
+                creatina TEXT DEFAULT 'sin_dato',
                 fuente TEXT NOT NULL,
                 nota TEXT
             )
@@ -84,26 +136,29 @@ def init_db():
                 nota TEXT
             )
         """)
-        # Migración automática si la tabla logs ya existía sin columnas nuevas
         cols = {row[1] for row in conn.execute("PRAGMA table_info(logs)").fetchall()}
+        if "tipo" not in cols:
+            conn.execute("ALTER TABLE logs ADD COLUMN tipo TEXT DEFAULT 'comida'")
         if "carbs" not in cols:
             conn.execute("ALTER TABLE logs ADD COLUMN carbs INTEGER")
         if "grasas" not in cols:
             conn.execute("ALTER TABLE logs ADD COLUMN grasas INTEGER")
         if "azucar_desayuno" not in cols:
             conn.execute("ALTER TABLE logs ADD COLUMN azucar_desayuno TEXT DEFAULT 'sin_dato'")
+        if "creatina" not in cols:
+            conn.execute("ALTER TABLE logs ADD COLUMN creatina TEXT DEFAULT 'sin_dato'")
 
 
-def analizar_con_gemini(texto: str | None, img_bytes: bytes | None) -> dict:
+def analizar_con_gemini(textos: list[str], fotos_bytes: list[bytes]) -> dict:
     contents = [SCHEMA_PROMPT]
-    if texto:
-        contents.append(f"Texto del usuario: {texto}")
-    if img_bytes:
-        image = Image.open(BytesIO(img_bytes))
-        contents.append(image)
+    texto_unido = " | ".join(t.strip() for t in textos if t and t.strip())
+    if texto_unido:
+        contents.append(f"Texto del usuario: {texto_unido}")
+    for img_bytes in fotos_bytes:
+        contents.append(Image.open(BytesIO(img_bytes)))
 
     resp = client.models.generate_content(
-        model="gemini-3.5-flash-lite",
+        model=MODEL_NAME,
         contents=contents,
         config=types.GenerateContentConfig(response_mime_type="application/json"),
     )
@@ -111,7 +166,6 @@ def analizar_con_gemini(texto: str | None, img_bytes: bytes | None) -> dict:
 
 
 def obtener_ultimo_peso() -> tuple[float | None, str | None, float | None]:
-    """Devuelve (ultimo_peso, fecha_ultimo, delta_vs_anterior)."""
     with sqlite3.connect(DB_PATH) as conn:
         rows = conn.execute(
             "SELECT peso_kg, fecha FROM pesos ORDER BY id DESC LIMIT 2"
@@ -125,19 +179,37 @@ def obtener_ultimo_peso() -> tuple[float | None, str | None, float | None]:
 
 def obtener_resumen_dia(fecha_str: str) -> dict:
     with sqlite3.connect(DB_PATH) as conn:
-        row = conn.execute(
+        cant_logs = conn.execute(
+            "SELECT COUNT(*) FROM logs WHERE fecha LIKE ?",
+            (f"{fecha_str}%",),
+        ).fetchone()[0]
+
+        total_dia = conn.execute(
             """
-            SELECT
-                COUNT(*),
-                COALESCE(SUM(kcal), 0),
-                COALESCE(SUM(prot), 0),
-                COALESCE(SUM(carbs), 0),
-                COALESCE(SUM(grasas), 0)
+            SELECT kcal, prot, carbs, grasas
             FROM logs
-            WHERE fecha LIKE ?
+            WHERE fecha LIKE ? AND tipo = 'total_dia' AND kcal IS NOT NULL
+            ORDER BY id DESC LIMIT 1
             """,
             (f"{fecha_str}%",),
         ).fetchone()
+
+        if total_dia:
+            sum_kcal, sum_prot, sum_carbs, sum_grasas = (v or 0 for v in total_dia)
+        else:
+            row = conn.execute(
+                """
+                SELECT
+                    COALESCE(SUM(kcal), 0),
+                    COALESCE(SUM(prot), 0),
+                    COALESCE(SUM(carbs), 0),
+                    COALESCE(SUM(grasas), 0)
+                FROM logs
+                WHERE fecha LIKE ? AND COALESCE(tipo, 'comida') != 'total_dia'
+                """,
+                (f"{fecha_str}%",),
+            ).fetchone()
+            sum_kcal, sum_prot, sum_carbs, sum_grasas = row
 
         entrenos = conn.execute(
             "SELECT DISTINCT entreno FROM logs WHERE fecha LIKE ? AND entreno NOT IN ('sin_dato', '')",
@@ -149,9 +221,12 @@ def obtener_resumen_dia(fecha_str: str) -> dict:
             (f"{fecha_str}%",),
         ).fetchall()
 
-    cant_logs, sum_kcal, sum_prot, sum_carbs, sum_grasas = row
-    lista_az = [a[0] for a in azucares]
+        creatinas = conn.execute(
+            "SELECT DISTINCT creatina FROM logs WHERE fecha LIKE ? AND creatina NOT IN ('sin_dato', '')",
+            (f"{fecha_str}%",),
+        ).fetchall()
 
+    lista_az = [a[0] for a in azucares]
     if "con_azucar" in lista_az:
         estado_azucar = "con_azucar"
     elif "sin_azucar" in lista_az:
@@ -159,21 +234,30 @@ def obtener_resumen_dia(fecha_str: str) -> dict:
     else:
         estado_azucar = "sin_dato"
 
-    # Evaluación usando tus bandas objetivo (el peso NO penaliza)
-    cumplio_kcal = cant_logs > 0 and (KCAL_MIN <= sum_kcal <= KCAL_MAX)
-    cumplio_prot = cant_logs > 0 and (sum_prot >= PROT_META - 10)
-    cumplio_grasas = cant_logs > 0 and (GRASAS_MIN <= sum_grasas <= GRASAS_MAX)
+    lista_cr = [c[0] for c in creatinas]
+    if "si" in lista_cr:
+        estado_creatina = "si"
+    elif "no" in lista_cr:
+        estado_creatina = "no"
+    else:
+        estado_creatina = "sin_dato"
+
+    cumplio_kcal = cant_logs > 0 and (METAS["kcal_min"] <= sum_kcal <= METAS["kcal_max"])
+    cumplio_prot = cant_logs > 0 and (sum_prot >= METAS["prot_meta"] - METAS["prot_tol"])
+    cumplio_grasas = cant_logs > 0 and (METAS["grasas_min"] <= sum_grasas <= METAS["grasas_max"])
     cumplio_objetivo = cumplio_kcal and cumplio_prot and estado_azucar != "con_azucar"
 
     return {
         "fecha": fecha_str,
         "cant_logs": cant_logs,
+        "uso_total_dia": bool(total_dia),
         "kcal": sum_kcal,
         "prot": sum_prot,
         "carbs": sum_carbs,
         "grasas": sum_grasas,
         "entrenos": ", ".join(e[0] for e in entrenos) if entrenos else "sin registro",
         "estado_azucar": estado_azucar,
+        "estado_creatina": estado_creatina,
         "cumplio_kcal": cumplio_kcal,
         "cumplio_prot": cumplio_prot,
         "cumplio_grasas": cumplio_grasas,
@@ -184,15 +268,16 @@ def obtener_resumen_dia(fecha_str: str) -> dict:
 def generar_mensaje_cierre(hoy_data: dict, ayer_data: dict, es_finde: bool) -> str:
     contexto = (
         f"HOY ({hoy_data['fecha']}): logs={hoy_data['cant_logs']}, "
-        f"kcal={hoy_data['kcal']} (meta {KCAL_MIN}-{KCAL_MAX}), "
-        f"prot={hoy_data['prot']}/{PROT_META}g, "
-        f"carbs={hoy_data['carbs']}/{CARBS_META}g, "
-        f"grasas={hoy_data['grasas']}g (meta {GRASAS_MIN}-{GRASAS_MAX}g), "
+        f"fuente_total={'total_dia_mfp' if hoy_data['uso_total_dia'] else 'suma_comidas'}, "
+        f"kcal={hoy_data['kcal']} (meta {METAS['kcal_min']}-{METAS['kcal_max']}), "
+        f"prot={hoy_data['prot']}/{METAS['prot_meta']}g, "
+        f"carbs={hoy_data['carbs']}/{METAS['carbs_meta']}g, "
+        f"grasas={hoy_data['grasas']}g (meta {METAS['grasas_min']}-{METAS['grasas_max']}g), "
         f"entreno={hoy_data['entrenos']}, desayuno_azucar={hoy_data['estado_azucar']}, "
-        f"cumplio_objetivo={hoy_data['cumplio_objetivo']}\n"
+        f"creatina={hoy_data['estado_creatina']}, cumplio_objetivo={hoy_data['cumplio_objetivo']}\n"
         f"AYER ({ayer_data['fecha']}): logs={ayer_data['cant_logs']}, "
-        f"kcal={ayer_data['kcal']} (meta {KCAL_MIN}-{KCAL_MAX}), "
-        f"prot={ayer_data['prot']}/{PROT_META}g, "
+        f"kcal={ayer_data['kcal']} (meta {METAS['kcal_min']}-{METAS['kcal_max']}), "
+        f"prot={ayer_data['prot']}/{METAS['prot_meta']}g, "
         f"desayuno_azucar={ayer_data['estado_azucar']}, cumplio_objetivo={ayer_data['cumplio_objetivo']}\n"
         f"Es viernes/fin de semana: {es_finde}"
     )
@@ -210,7 +295,7 @@ def generar_mensaje_cierre(hoy_data: dict, ayer_data: dict, es_finde: bool) -> s
 
     try:
         resp = client.models.generate_content(
-            model="gemini-3.5-flash-lite",
+            model=MODEL_NAME,
             contents=prompt,
         )
         return (resp.text or "").strip()
@@ -220,25 +305,10 @@ def generar_mensaje_cierre(hoy_data: dict, ayer_data: dict, es_finde: bool) -> s
         return "Día imperfecto, y está bien: lo importante es no soltar el hilo y volver a tu plan mañana."
 
 
-async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if update.effective_chat.id != ALLOWED_ID:
-        return
-
+async def procesar_lote(update: Update, textos: list[str], fotos_bytes: list[bytes]):
     msg = update.message
-    texto = (msg.caption or msg.text or "").strip() or None
-    img_bytes = None
-
-    if msg.photo:
-        photo_file = await msg.photo[-1].get_file()
-        buf = BytesIO()
-        await photo_file.download_to_memory(out=buf)
-        img_bytes = buf.getvalue()
-
-    if not texto and not img_bytes:
-        return
-
     try:
-        data = analizar_con_gemini(texto, img_bytes)
+        data = analizar_con_gemini(textos, fotos_bytes)
     except Exception as e:
         await msg.reply_text(
             f"No pude leerlo con la IA ahora ({e}). Si querés, pasame los números de MyFitnessPal en texto."
@@ -246,24 +316,35 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     ahora = datetime.now(TZ).strftime("%Y-%m-%d %H:%M")
+    tipo = data.get("tipo") if data.get("tipo") in ("comida", "total_dia") else "comida"
     entreno = data.get("entreno") or "sin_dato"
     azucar = data.get("azucar_desayuno") or "sin_dato"
+    creatina = data.get("creatina") if data.get("creatina") in ("si", "no") else "sin_dato"
     kcal = data.get("kcal")
     prot = data.get("prot_g")
     carbs = data.get("carbs_g")
     grasas = data.get("grasas_g")
     peso_kg = data.get("peso_kg")
-    tiene_comida = any(v is not None for v in (kcal, prot, carbs, grasas)) or entreno != "sin_dato" or azucar != "sin_dato"
-    fuente = "mfp_img" if (img_bytes and data.get("tiene_numeros_mfp")) else ("foto_sin_mfp" if img_bytes else "texto")
+    tiene_comida = (
+        any(v is not None for v in (kcal, prot, carbs, grasas))
+        or entreno != "sin_dato"
+        or azucar != "sin_dato"
+        or creatina != "sin_dato"
+    )
+    fuente = (
+        "mfp_img"
+        if (fotos_bytes and data.get("tiene_numeros_mfp"))
+        else ("foto_sin_mfp" if fotos_bytes else "texto")
+    )
 
     with sqlite3.connect(DB_PATH) as conn:
-        if tiene_comida or img_bytes:
+        if tiene_comida or fotos_bytes:
             conn.execute(
                 """
-                INSERT INTO logs (fecha, kcal, prot, carbs, grasas, entreno, azucar_desayuno, fuente, nota)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                INSERT INTO logs (fecha, tipo, kcal, prot, carbs, grasas, entreno, azucar_desayuno, creatina, fuente, nota)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
-                (ahora, kcal, prot, carbs, grasas, entreno, azucar, fuente, data.get("resumen_corto", "")),
+                (ahora, tipo, kcal, prot, carbs, grasas, entreno, azucar, creatina, fuente, data.get("resumen_corto", "")),
             )
         if peso_kg is not None and 40 <= float(peso_kg) <= 200:
             conn.execute(
@@ -272,8 +353,9 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
             )
 
     lineas = []
-    if tiene_comida or img_bytes:
-        lineas.append(f"Listo, anotado ({entreno} · {fuente}):")
+    if tiene_comida or fotos_bytes:
+        n_fotos = f" · {len(fotos_bytes)} foto(s)" if fotos_bytes else ""
+        lineas.append(f"Listo, anotado ({tipo} · {entreno} · {fuente}{n_fotos}):")
         if kcal is not None:
             lineas.append(f"• Kcal: {kcal}")
         if prot is not None or carbs is not None or grasas is not None:
@@ -286,6 +368,8 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
             lineas.append("• Desayuno sin azúcar: bien ahí.")
         elif azucar == "con_azucar":
             lineas.append("• Desayuno con azúcar registrado.")
+        if creatina == "si":
+            lineas.append("• Creatina marcada como tomada.")
     if peso_kg is not None and 40 <= float(peso_kg) <= 200:
         lineas.append(f"• Peso anotado: {float(peso_kg):.1f} kg")
     if data.get("feedback"):
@@ -294,10 +378,50 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await msg.reply_text("\n".join(lineas) if lineas else "Anotado.")
 
 
+async def _flush_media_group(group_id: str, delay: float = 1.5):
+    await asyncio.sleep(delay)
+    grupo = MEDIA_GROUPS.pop(group_id, None)
+    if not grupo:
+        return
+    await procesar_lote(grupo["update"], grupo["textos"], grupo["fotos"])
+
+
+async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if update.effective_chat.id != ALLOWED_ID:
+        return
+
+    msg = update.message
+    texto = (msg.caption or msg.text or "").strip()
+    img_bytes = None
+
+    if msg.photo:
+        photo_file = await msg.photo[-1].get_file()
+        buf = BytesIO()
+        await photo_file.download_to_memory(out=buf)
+        img_bytes = buf.getvalue()
+
+    if not texto and not img_bytes:
+        return
+
+    if msg.media_group_id:
+        gid = msg.media_group_id
+        grupo = MEDIA_GROUPS[gid]
+        grupo["update"] = msg
+        if texto:
+            grupo["textos"].append(texto)
+        if img_bytes:
+            grupo["fotos"].append(img_bytes)
+        if grupo["task"] and not grupo["task"].done():
+            grupo["task"].cancel()
+        grupo["task"] = asyncio.create_task(_flush_media_group(gid))
+        return
+
+    await procesar_lote(msg, [texto] if texto else [], [img_bytes] if img_bytes else [])
+
+
 async def prompt_recordatorio(context: ContextTypes.DEFAULT_TYPE):
     mensaje_base = context.job.data
     ahora = datetime.now(TZ)
-    # Recordatorio extra de finde en el mensaje de las 20:00 (viernes=4, sábado=5, domingo=6)
     if ahora.hour == 20 and ahora.weekday() in (4, 5, 6):
         mensaje_base = (
             f"{mensaje_base}\n"
@@ -323,18 +447,26 @@ async def resumen_diario(context: ContextTypes.DEFAULT_TYPE):
         delta_txt = f" ({delta_peso:+.1f} kg vs. anterior)" if delta_peso is not None else ""
         peso_linea = f"\n• Último peso: {ultimo_peso:.1f} kg ({fecha_peso}){delta_txt}"
 
+    fuente_txt = "total_dia MFP" if hoy_data["uso_total_dia"] else "suma de comidas"
+
+    if hoy_data["estado_creatina"] == "si":
+        creatina_linea = "\n💊 Creatina: tomada hoy."
+    else:
+        creatina_linea = "\n💊 Recordatorio: si hoy todavía no tomaste creatina, tomala ahora (si ya la tomaste, avisame)."
+
     await context.bot.send_message(
         chat_id=ALLOWED_ID,
         text=(
-            f"📊 Cierre del día ({hoy_str})\n"
+            f"📊 Cierre del día ({hoy_str} · {fuente_txt})\n"
             f"• Registros: {hoy_data['cant_logs']}\n"
-            f"• Kcal: {hoy_data['kcal']} (meta {KCAL_MIN}–{KCAL_MAX})\n"
-            f"• Prot: {hoy_data['prot']}g / {PROT_META}g ({hoy_data['prot'] - PROT_META:+d}g)\n"
-            f"• Carbs: {hoy_data['carbs']}g / {CARBS_META}g ({hoy_data['carbs'] - CARBS_META:+d}g)\n"
-            f"• Grasas: {hoy_data['grasas']}g (meta {GRASAS_MIN}–{GRASAS_MAX}g)\n"
+            f"• Kcal: {hoy_data['kcal']} (meta {METAS['kcal_min']}–{METAS['kcal_max']})\n"
+            f"• Prot: {hoy_data['prot']}g / {METAS['prot_meta']}g ({hoy_data['prot'] - METAS['prot_meta']:+d}g)\n"
+            f"• Carbs: {hoy_data['carbs']}g / {METAS['carbs_meta']}g ({hoy_data['carbs'] - METAS['carbs_meta']:+d}g)\n"
+            f"• Grasas: {hoy_data['grasas']}g (meta {METAS['grasas_min']}–{METAS['grasas_max']}g)\n"
             f"• Entreno: {hoy_data['entrenos']} | Azúcar desayuno: {hoy_data['estado_azucar']}"
             f"{peso_linea}\n\n"
             f"{mensaje_ai}"
+            f"{creatina_linea}"
         ),
     )
 
@@ -348,18 +480,18 @@ async def semana(update: Update, context: ContextTypes.DEFAULT_TYPE):
             """
             SELECT COUNT(*), AVG(kcal), AVG(prot), AVG(carbs), AVG(grasas)
             FROM logs
-            WHERE kcal IS NOT NULL AND fecha >= ?
+            WHERE kcal IS NOT NULL AND COALESCE(tipo, 'comida') != 'total_dia' AND fecha >= ?
             """,
             (desde,),
         ).fetchone()
 
     if not count:
-        await update.message.reply_text("Todavía no hay registros numéricos en los últimos 7 días.")
+        await update.message.reply_text("Todavía no hay registros numéricos de comidas en los últimos 7 días.")
         return
 
     await update.message.reply_text(
         f"Últimos 7 días ({count} registros con kcal):\n"
-        f"• Promedio Kcal: {avg_kcal:.0f} (meta {KCAL_MIN}–{KCAL_MAX})\n"
+        f"• Promedio Kcal: {avg_kcal:.0f} (meta {METAS['kcal_min']}–{METAS['kcal_max']})\n"
         f"• Prot: {(avg_prot or 0):.0f}g | Carbs: {(avg_carbs or 0):.0f}g | Grasas: {(avg_grasas or 0):.0f}g"
     )
 
@@ -382,28 +514,54 @@ async def peso_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text("\n".join(lineas))
 
 
+async def borrar_ultimo(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if update.effective_chat.id != ALLOWED_ID:
+        return
+    objetivo = (context.args[0].lower() if context.args else "log")
+    with sqlite3.connect(DB_PATH) as conn:
+        if objetivo == "peso":
+            row = conn.execute("SELECT id, fecha, peso_kg FROM pesos ORDER BY id DESC LIMIT 1").fetchone()
+            if not row:
+                await update.message.reply_text("No hay pesos para borrar.")
+                return
+            conn.execute("DELETE FROM pesos WHERE id = ?", (row[0],))
+            await update.message.reply_text(f"Borré el último peso ({row[2]:.1f} kg · {row[1][:10]}).")
+        else:
+            row = conn.execute("SELECT id, fecha, tipo, kcal, nota FROM logs ORDER BY id DESC LIMIT 1").fetchone()
+            if not row:
+                await update.message.reply_text("No hay registros en logs para borrar.")
+                return
+            conn.execute("DELETE FROM logs WHERE id = ?", (row[0],))
+            await update.message.reply_text(f"Borré el último registro ({row[2]} · {row[3]} kcal · {row[1][:10]}).")
+
+
 if __name__ == "__main__":
     init_db()
     app = ApplicationBuilder().token(TOKEN).build()
 
     jq = app.job_queue
 
-    # Recordatorios fijos y amables (hora Argentina, sin consumir cuota extra de IA)
-    agenda = [
-        (time(8, 0, tzinfo=TZ), "Buen día. Acordate de arrancar el desayuno sin azúcares agregados; si hoy te pesaste, podés pasarme el número (cero drama si no)."),
-        (time(11, 0, tzinfo=TZ), "¿Cómo salió ese desayuno? Cuando puedas pasame la captura o los datos de MyFitnessPal."),
-        (time(13, 0, tzinfo=TZ), "¿Qué almorzaste hoy? Si tenés a mano lo de MyFitnessPal, sumalo por acá."),
-        (time(18, 0, tzinfo=TZ), "¿Cómo va la merienda? Contame también si hoy entrenaste."),
-        (time(20, 0, tzinfo=TZ), "¿Qué hay de cena? Pasame la captura o los valores de MyFitnessPal así armamos el cierre."),
-    ]
+    if MODO_RECORDATORIOS == "noche":
+        agenda = [
+            (time(20, 0, tzinfo=TZ), "Hora del volcado: pasame la captura final de MFP o todo junto (peso, entreno, azúcar y creatina)."),
+        ]
+    else:
+        agenda = [
+            (time(8, 0, tzinfo=TZ), "Buen día. Acordate de arrancar el desayuno sin azúcares agregados; si hoy te pesaste, podés pasarme el número (cero drama si no)."),
+            (time(11, 0, tzinfo=TZ), "¿Cómo salió ese desayuno? Cuando puedas pasame la captura o los datos de MyFitnessPal."),
+            (time(13, 0, tzinfo=TZ), "¿Qué almorzaste hoy? Si tenés a mano lo de MyFitnessPal, sumalo por acá."),
+            (time(18, 0, tzinfo=TZ), "¿Cómo va la merienda? Contame también si hoy entrenaste."),
+            (time(20, 0, tzinfo=TZ), "¿Qué hay de cena? Pasame la captura o todo junto así armamos el cierre."),
+        ]
+
     for hora, mensaje in agenda:
         jq.run_daily(prompt_recordatorio, time=hora, data=mensaje)
 
-    # Cierre con IA a las 20:30
     jq.run_daily(resumen_diario, time=time(20, 30, tzinfo=TZ))
 
     app.add_handler(CommandHandler("semana", semana))
     app.add_handler(CommandHandler("peso", peso_cmd))
+    app.add_handler(CommandHandler("borrar_ultimo", borrar_ultimo))
     app.add_handler(MessageHandler((filters.TEXT | filters.PHOTO) & ~filters.COMMAND, handle_message))
 
     app.run_polling()
