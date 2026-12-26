@@ -72,7 +72,7 @@ if not GEMINI_API_KEY:
 
 client = genai.Client(api_key=GEMINI_API_KEY)
 
-MEDIA_GROUPS: dict[str, dict] = defaultdict(lambda: {"fotos": [], "textos": [], "task": None, "update": None})
+MEDIA_GROUPS: dict[str, dict] = defaultdict(lambda: {"fotos": [], "textos": [], "task": None, "msg": None})
 
 SCHEMA_PROMPT = """
 Sos un mentor y amigo cercano de nutrición: cálido, claro, firme en los hechos y sin sermones.
@@ -305,8 +305,7 @@ def generar_mensaje_cierre(hoy_data: dict, ayer_data: dict, es_finde: bool) -> s
         return "Día imperfecto, y está bien: lo importante es no soltar el hilo y volver a tu plan mañana."
 
 
-async def procesar_lote(update: Update, textos: list[str], fotos_bytes: list[bytes]):
-    msg = update.message
+async def procesar_lote(msg, textos: list[str], fotos_bytes: list[bytes]):
     try:
         data = analizar_con_gemini(textos, fotos_bytes)
     except Exception as e:
@@ -381,9 +380,9 @@ async def procesar_lote(update: Update, textos: list[str], fotos_bytes: list[byt
 async def _flush_media_group(group_id: str, delay: float = 1.5):
     await asyncio.sleep(delay)
     grupo = MEDIA_GROUPS.pop(group_id, None)
-    if not grupo:
+    if not grupo or not grupo["msg"]:
         return
-    await procesar_lote(grupo["update"], grupo["textos"], grupo["fotos"])
+    await procesar_lote(grupo["msg"], grupo["textos"], grupo["fotos"])
 
 
 async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -406,7 +405,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if msg.media_group_id:
         gid = msg.media_group_id
         grupo = MEDIA_GROUPS[gid]
-        grupo["update"] = msg
+        grupo["msg"] = msg
         if texto:
             grupo["textos"].append(texto)
         if img_bytes:
