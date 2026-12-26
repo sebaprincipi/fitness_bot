@@ -3,18 +3,23 @@ import json
 import os
 import re
 import sqlite3
+import time as pytime
 from collections import defaultdict
 from datetime import datetime, time, timedelta
 from io import BytesIO
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
+import matplotlib
 from dotenv import load_dotenv
 from google import genai
 from google.genai import types
 from PIL import Image
 from telegram import Update
 from telegram.ext import ApplicationBuilder, CommandHandler, ContextTypes, MessageHandler, filters
+
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt  # noqa: E402
 
 load_dotenv()
 
@@ -23,6 +28,7 @@ ALLOWED_ID = int(os.getenv("ALLOWED_CHAT_ID"))
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
 
 MODEL_NAME = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite")
+FALLBACK_MODEL = os.getenv("GEMINI_FALLBACK_MODEL", "")
 MODO_RECORDATORIOS = os.getenv("MODO_RECORDATORIOS", "completo").lower()  # "completo" | "noche"
 TZ = ZoneInfo(os.getenv("TZ", "America/Argentina/Buenos_Aires"))
 DB_PATH = os.getenv("DB_PATH", "/data/nutri.db" if os.path.exists("/data") else "nutri.db")
@@ -102,6 +108,7 @@ Reglas importantes para MyFitnessPal y volcados:
   - Grasas (G o a veces "V" por error de traducción en MFP): round((kcal * %G / 100) / 9)
 - NO inventes números exactos si es solo una foto de un plato sin valores de MFP.
 - Si el usuario menciona su peso corporal en kg (ej. "peso 76.5" o "76.8 hoy"), devolvelo en "peso_kg". Si no, null.
+- Si el usuario menciona su cintura en cm (ej. "cintura 84", "83.5 cm"), devolvelo en "cintura_cm". Si no, null.
 - Si menciona que tomó creatina (o suplementos que incluyen creatina), poné "creatina": "si"; si dice que no la tomó, "no"; si no dice nada, "sin_dato".
 
 Devolvé ÚNICAMENTE un JSON válido con este esquema:
@@ -113,6 +120,7 @@ Devolvé ÚNICAMENTE un JSON válido con este esquema:
   "carbs_g": int_o_null,
   "grasas_g": int_o_null,
   "peso_kg": float_o_null,
+  "cintura_cm": float_o_null,
   "entreno": "fuerza|run|descanso|sin_dato",
   "azucar_desayuno": "sin_azucar|con_azucar|sin_dato",
   "creatina": "si|no|sin_dato",
@@ -150,6 +158,15 @@ def init_db():
             )
         """)
         conn.execute("""
+            CREATE TABLE IF NOT EXISTS medidas (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                fecha TEXT NOT NULL,
+                peso_kg REAL,
+                cintura_cm REAL,
+                nota TEXT
+            )
+        """)
+        conn.execute("""
             CREATE TABLE IF NOT EXISTS pantalla (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 fecha TEXT NOT NULL,
@@ -169,11 +186,79 @@ def init_db():
         if "creatina" not in cols:
             conn.execute("ALTER TABLE logs ADD COLUMN creatina TEXT DEFAULT 'sin_dato'")
 
+        # Migración única de pesos históricos a medidas si la tabla está vacía
+        cnt_medidas = conn.execute("SELECT COUNT(*) FROM medidas").fetchone()[0]
+        if cnt_medidas == 0:
+            rows_pesos = conn.execute("SELECT fecha, peso_kg, nota FROM pesos ORDER BY id ASC").fetchall()
+            for fecha, peso_kg, nota in rows_pesos:
+                conn.execute(
+                    "INSERT INTO medidas (fecha, peso_kg, cintura_cm, nota) VALUES (?, ?, NULL, ?)",
+                    (fecha, peso_kg, nota or "migrado_pesos"),
+                )
+
+
+def _preparar_imagen(img_bytes: bytes, max_lado: int = 1280) -> Image.Image:
+    img = Image.open(BytesIO(img_bytes)).convert("RGB")
+    if max(img.size) > max_lado:
+        img.thumbnail((max_lado, max_lado))
+    return img
+
+
+def analizar_con_gemini(textos: list[str], fotos_bytes: list[bytes]) -> dict:
+    base_contents = [SCHEMA_PROMPT]
+    texto_unido = " | ".join(t.strip() for t in textos if t and t.strip())
+    if texto_unido:
+        base_contents.append(f"Texto del usuario: {texto_unido}")
+    for img_bytes in fotos_bytes:
+        base_contents.append(_preparar_imagen(img_bytes))
+
+    modelos = [m for m in (MODEL_NAME, FALLBACK_MODEL) if m]
+    ultimo_err = None
+
+    for modelo in modelos:
+        for intento in range(3):
+            try:
+                resp = client.models.generate_content(
+                    model=modelo,
+                    contents=base_contents,
+                    config=types.GenerateContentConfig(response_mime_type="application/json"),
+                )
+                return json.loads(resp.text)
+            except Exception as e:
+                ultimo_err = e
+                msg = str(e)
+                es_transitorio = any(
+                    code in msg for code in ("503", "429", "UNAVAILABLE", "RESOURCE_EXHAUSTED")
+                )
+                if not es_transitorio or intento == 2:
+                    break
+                pytime.sleep(1.5 * (2**intento))
+
+    raise ultimo_err
+
+
+def pide_grafico_texto(texto: str) -> bool:
+    t = texto.lower()
+    return any(
+        k in t
+        for k in (
+            "grafico",
+            "gráfico",
+            "graficos",
+            "gráficos",
+            "curva de peso",
+            "curva de cintura",
+            "evolucion de peso",
+            "evolución de peso",
+            "evolucion de cintura",
+            "evolución de cintura",
+        )
+    )
+
 
 def parsear_horas_pantalla(texto: str, esperando: bool) -> float | None:
     t = texto.lower().strip().replace(",", ".")
-    # Evitar confundir con peso corporal explícito
-    if "kg" in t or "peso" in t:
+    if any(k in t for k in ("kg", "peso", "cintura", "cm")):
         return None
 
     m_expl = re.search(
@@ -218,32 +303,83 @@ def feedback_pantalla(horas: float) -> str:
     )
 
 
-def analizar_con_gemini(textos: list[str], fotos_bytes: list[bytes]) -> dict:
-    contents = [SCHEMA_PROMPT]
-    texto_unido = " | ".join(t.strip() for t in textos if t and t.strip())
-    if texto_unido:
-        contents.append(f"Texto del usuario: {texto_unido}")
-    for img_bytes in fotos_bytes:
-        contents.append(Image.open(BytesIO(img_bytes)))
-
-    resp = client.models.generate_content(
-        model=MODEL_NAME,
-        contents=contents,
-        config=types.GenerateContentConfig(response_mime_type="application/json"),
-    )
-    return json.loads(resp.text)
-
-
 def obtener_ultimo_peso() -> tuple[float | None, str | None, float | None]:
     with sqlite3.connect(DB_PATH) as conn:
         rows = conn.execute(
-            "SELECT peso_kg, fecha FROM pesos ORDER BY id DESC LIMIT 2"
+            "SELECT peso_kg, fecha FROM medidas WHERE peso_kg IS NOT NULL ORDER BY id DESC LIMIT 2"
         ).fetchall()
     if not rows:
         return None, None, None
     ultimo_peso, ultima_fecha = rows[0]
     delta = (ultimo_peso - rows[1][0]) if len(rows) > 1 else None
     return ultimo_peso, ultima_fecha[:10], delta
+
+
+def obtener_ultima_cintura() -> tuple[float | None, str | None, float | None]:
+    with sqlite3.connect(DB_PATH) as conn:
+        rows = conn.execute(
+            "SELECT cintura_cm, fecha FROM medidas WHERE cintura_cm IS NOT NULL ORDER BY id DESC LIMIT 2"
+        ).fetchall()
+    if not rows:
+        return None, None, None
+    ultima_c, ultima_fecha = rows[0]
+    delta = (ultima_c - rows[1][0]) if len(rows) > 1 else None
+    return ultima_c, ultima_fecha[:10], delta
+
+
+def generar_grafico_medidas_png() -> BytesIO | None:
+    with sqlite3.connect(DB_PATH) as conn:
+        pesos_rows = conn.execute(
+            "SELECT fecha, peso_kg FROM medidas WHERE peso_kg IS NOT NULL ORDER BY fecha ASC, id ASC"
+        ).fetchall()
+        cintura_rows = conn.execute(
+            "SELECT fecha, cintura_cm FROM medidas WHERE cintura_cm IS NOT NULL ORDER BY fecha ASC, id ASC"
+        ).fetchall()
+
+    if not pesos_rows and not cintura_rows:
+        return None
+
+    fig, axes = plt.subplots(2, 1, figsize=(8, 6), sharex=False)
+    fig.patch.set_facecolor("#111318")
+
+    # Gráfico de peso
+    ax_p = axes[0]
+    ax_p.set_facecolor("#181b22")
+    if pesos_rows:
+        fechas_p = [datetime.fromisoformat(r[0][:16]) for r in pesos_rows]
+        vals_p = [r[1] for r in pesos_rows]
+        ax_p.plot(fechas_p, vals_p, marker="o", linewidth=2, color="#4da3ff")
+        ax_p.set_ylabel("Peso (kg)", color="#e6e9ef")
+        ax_p.set_title("Evolución de peso corporal", color="#ffffff", fontsize=11)
+    else:
+        ax_p.text(0.5, 0.5, "Sin datos de peso aún", ha="center", va="center", color="#9aa4b2")
+        ax_p.set_title("Evolución de peso corporal", color="#ffffff", fontsize=11)
+    ax_p.tick_params(colors="#c7d0dc")
+    ax_p.grid(True, linestyle="--", alpha=0.25)
+
+    # Gráfico de cintura
+    ax_c = axes[1]
+    ax_c.set_facecolor("#181b22")
+    if cintura_rows:
+        fechas_c = [datetime.fromisoformat(r[0][:16]) for r in cintura_rows]
+        vals_c = [r[1] for r in cintura_rows]
+        ax_c.plot(fechas_c, vals_c, marker="o", linewidth=2, color="#f5a623")
+        ax_c.set_ylabel("Cintura (cm)", color="#e6e9ef")
+        ax_c.set_title("Evolución de cintura", color="#ffffff", fontsize=11)
+    else:
+        ax_c.text(0.5, 0.5, "Sin datos de cintura aún", ha="center", va="center", color="#9aa4b2")
+        ax_c.set_title("Evolución de cintura", color="#ffffff", fontsize=11)
+    ax_c.tick_params(colors="#c7d0dc")
+    ax_c.grid(True, linestyle="--", alpha=0.25)
+
+    fig.autofmt_xdate()
+    plt.tight_layout()
+
+    buf = BytesIO()
+    plt.savefig(buf, format="png", dpi=150, facecolor=fig.get_facecolor())
+    plt.close(fig)
+    buf.seek(0)
+    return buf
 
 
 def obtener_resumen_dia(fecha_str: str) -> dict:
@@ -366,7 +502,7 @@ def generar_mensaje_cierre(hoy_data: dict, ayer_data: dict, es_finde: bool) -> s
         "2. Si no cumplió o faltaron registros, dale un mensaje motivacional y práctico (sin culpa ni retos).\n"
         "3. Conectá explícitamente con AYER: celebrá la racha si ayer cumplió, o marcá el rebote/aprendizaje si ayer no cumplió.\n"
         "4. Si es viernes o fin de semana, sumá una frase corta recordando reservar margen en macros/calorías si sale a la noche.\n"
-        "5. Nunca penalices ni reproches si no registró peso.\n\n"
+        "5. Nunca penalices ni reproches si no registró peso o cintura.\n\n"
         f"{contexto}"
     )
 
@@ -401,6 +537,11 @@ async def procesar_lote(msg, textos: list[str], fotos_bytes: list[bytes]):
     carbs = data.get("carbs_g")
     grasas = data.get("grasas_g")
     peso_kg = data.get("peso_kg")
+    cintura_cm = data.get("cintura_cm")
+
+    peso_val = float(peso_kg) if (peso_kg is not None and 40 <= float(peso_kg) <= 200) else None
+    cintura_val = float(cintura_cm) if (cintura_cm is not None and 45 <= float(cintura_cm) <= 180) else None
+
     tiene_comida = (
         any(v is not None for v in (kcal, prot, carbs, grasas))
         or entreno != "sin_dato"
@@ -422,11 +563,16 @@ async def procesar_lote(msg, textos: list[str], fotos_bytes: list[bytes]):
                 """,
                 (ahora, tipo, kcal, prot, carbs, grasas, entreno, azucar, creatina, fuente, data.get("resumen_corto", "")),
             )
-        if peso_kg is not None and 40 <= float(peso_kg) <= 200:
+        if peso_val is not None or cintura_val is not None:
             conn.execute(
-                "INSERT INTO pesos (fecha, peso_kg, nota) VALUES (?, ?, ?)",
-                (ahora, float(peso_kg), data.get("resumen_corto", "")),
+                "INSERT INTO medidas (fecha, peso_kg, cintura_cm, nota) VALUES (?, ?, ?, ?)",
+                (ahora, peso_val, cintura_val, data.get("resumen_corto", "")),
             )
+            if peso_val is not None:
+                conn.execute(
+                    "INSERT INTO pesos (fecha, peso_kg, nota) VALUES (?, ?, ?)",
+                    (ahora, peso_val, data.get("resumen_corto", "")),
+                )
 
     lineas = []
     if tiene_comida or fotos_bytes:
@@ -446,8 +592,10 @@ async def procesar_lote(msg, textos: list[str], fotos_bytes: list[bytes]):
             lineas.append("• Desayuno con azúcar registrado.")
         if creatina == "si":
             lineas.append("• Creatina marcada como tomada.")
-    if peso_kg is not None and 40 <= float(peso_kg) <= 200:
-        lineas.append(f"• Peso anotado: {float(peso_kg):.1f} kg")
+    if peso_val is not None:
+        lineas.append(f"• Peso anotado: {peso_val:.1f} kg")
+    if cintura_val is not None:
+        lineas.append(f"• Cintura anotada: {cintura_val:.1f} cm")
     if data.get("feedback"):
         lineas.append(f"• {data['feedback']}")
 
@@ -479,6 +627,11 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         img_bytes = buf.getvalue()
 
     if not texto and not img_bytes:
+        return
+
+    # Gráfico bajo demanda por texto explícito
+    if texto and not img_bytes and not msg.media_group_id and pide_grafico_texto(texto):
+        await grafico_cmd(update, context)
         return
 
     # Interceptar reporte de horas de pantalla cuando no hay foto
@@ -515,7 +668,13 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def prompt_recordatorio(context: ContextTypes.DEFAULT_TYPE):
     mensaje_base = context.job.data
     ahora = datetime.now(TZ)
-    if ahora.hour == 20 and ahora.weekday() in (4, 5, 6):
+    if ahora.hour == 8:
+        if ahora.weekday() in (5, 6):
+            mensaje_base = (
+                f"{mensaje_base}\n"
+                "📸 Finde: acordate también de sacar y guardar tu foto de avance para comparar más adelante."
+            )
+    elif ahora.hour == 20 and ahora.weekday() in (4, 5, 6):
         mensaje_base = (
             f"{mensaje_base}\n"
             "Tip de finde: si hoy o este fin de semana salís a la noche, guardate margen en calorías y macros "
@@ -533,12 +692,18 @@ async def resumen_diario(context: ContextTypes.DEFAULT_TYPE):
     hoy_data = obtener_resumen_dia(hoy_str)
     ayer_data = obtener_resumen_dia(ayer_str)
     ultimo_peso, fecha_peso, delta_peso = obtener_ultimo_peso()
+    ultima_cintura, fecha_cintura, delta_cintura = obtener_ultima_cintura()
     mensaje_ai = generar_mensaje_cierre(hoy_data, ayer_data, es_finde)
 
     peso_linea = ""
     if ultimo_peso is not None:
         delta_txt = f" ({delta_peso:+.1f} kg vs. anterior)" if delta_peso is not None else ""
         peso_linea = f"\n• Último peso: {ultimo_peso:.1f} kg ({fecha_peso}){delta_txt}"
+
+    cintura_linea = ""
+    if ultima_cintura is not None:
+        delta_c_txt = f" ({delta_cintura:+.1f} cm vs. anterior)" if delta_cintura is not None else ""
+        cintura_linea = f"\n• Última cintura: {ultima_cintura:.1f} cm ({fecha_cintura}){delta_c_txt}"
 
     pantalla_linea = ""
     if hoy_data["pantalla_h"] is not None:
@@ -564,6 +729,7 @@ async def resumen_diario(context: ContextTypes.DEFAULT_TYPE):
             f"• Grasas: {hoy_data['grasas']}g (meta {METAS['grasas_min']}–{METAS['grasas_max']}g)\n"
             f"• Entreno: {hoy_data['entrenos']} | Azúcar desayuno: {hoy_data['estado_azucar']}"
             f"{peso_linea}"
+            f"{cintura_linea}"
             f"{pantalla_linea}\n\n"
             f"{mensaje_ai}"
             f"{creatina_linea}\n\n"
@@ -571,6 +737,16 @@ async def resumen_diario(context: ContextTypes.DEFAULT_TYPE):
             "🌙 Dejá el celu lejos esta noche para no tentarte."
         ),
     )
+
+
+async def grafico_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if update.effective_chat.id != ALLOWED_ID:
+        return
+    buf = generar_grafico_medidas_png()
+    if buf is None:
+        await update.message.reply_text("Todavía no hay registros de peso ni cintura para graficar.")
+        return
+    await update.message.reply_photo(photo=buf, caption="Evolución de peso y cintura.")
 
 
 async def semana(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -609,16 +785,26 @@ async def peso_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     with sqlite3.connect(DB_PATH) as conn:
         rows = conn.execute(
-            "SELECT fecha, peso_kg FROM pesos ORDER BY id DESC LIMIT 10"
+            """
+            SELECT fecha, peso_kg, cintura_cm
+            FROM medidas
+            WHERE peso_kg IS NOT NULL OR cintura_cm IS NOT NULL
+            ORDER BY id DESC LIMIT 10
+            """
         ).fetchall()
 
     if not rows:
-        await update.message.reply_text("Todavía no hay pesos registrados. Cuando quieras mandame algo como 'peso 76.5' y lo voy guardando.")
+        await update.message.reply_text("Todavía no hay medidas registradas. Mandame algo como 'peso 76.5, cintura 83'.")
         return
 
-    lineas = ["Últimos pesos registrados:"]
-    for fecha, p in rows:
-        lineas.append(f"• {fecha[:10]}: {p:.1f} kg")
+    lineas = ["Últimas medidas registradas:"]
+    for fecha, p, c in rows:
+        partes = []
+        if p is not None:
+            partes.append(f"{p:.1f} kg")
+        if c is not None:
+            partes.append(f"cintura {c:.1f} cm")
+        lineas.append(f"• {fecha[:10]}: " + " · ".join(partes))
     await update.message.reply_text("\n".join(lineas))
 
 
@@ -627,13 +813,15 @@ async def borrar_ultimo(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     objetivo = (context.args[0].lower() if context.args else "log")
     with sqlite3.connect(DB_PATH) as conn:
-        if objetivo == "peso":
-            row = conn.execute("SELECT id, fecha, peso_kg FROM pesos ORDER BY id DESC LIMIT 1").fetchone()
+        if objetivo in ("peso", "medida", "cintura"):
+            row = conn.execute("SELECT id, fecha, peso_kg, cintura_cm FROM medidas ORDER BY id DESC LIMIT 1").fetchone()
             if not row:
-                await update.message.reply_text("No hay pesos para borrar.")
+                await update.message.reply_text("No hay medidas para borrar.")
                 return
-            conn.execute("DELETE FROM pesos WHERE id = ?", (row[0],))
-            await update.message.reply_text(f"Borré el último peso ({row[2]:.1f} kg · {row[1][:10]}).")
+            conn.execute("DELETE FROM medidas WHERE id = ?", (row[0],))
+            await update.message.reply_text(
+                f"Borré la última medida ({row[2]} kg · {row[3]} cm · {row[1][:10]})."
+            )
         elif objetivo == "pantalla":
             row = conn.execute("SELECT id, fecha, horas FROM pantalla ORDER BY id DESC LIMIT 1").fetchone()
             if not row:
@@ -650,19 +838,27 @@ async def borrar_ultimo(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await update.message.reply_text(f"Borré el último registro ({row[2]} · {row[3]} kcal · {row[1][:10]}).")
 
 
+async def error_handler(update: object, context: ContextTypes.DEFAULT_TYPE):
+    print(f"[ERROR] {context.error}")
+
+
 if __name__ == "__main__":
     init_db()
     app = ApplicationBuilder().token(TOKEN).build()
+    app.add_error_handler(error_handler)
 
     jq = app.job_queue
 
     if MODO_RECORDATORIOS == "noche":
         agenda = [
-            (time(20, 0, tzinfo=TZ), "Hora del volcado: pasame la captura final de MFP o todo junto (peso, entreno, azúcar y creatina)."),
+            (time(20, 0, tzinfo=TZ), "Hora del volcado: pasame la captura final de MFP o todo junto (peso, cintura, entreno, azúcar y creatina)."),
         ]
     else:
         agenda = [
-            (time(8, 0, tzinfo=TZ), "Buen día. Acordate de arrancar el desayuno sin azúcares agregados; si hoy te pesaste, podés pasarme el número (cero drama si no)."),
+            (
+                time(8, 0, tzinfo=TZ),
+                "Buen día. Acordate de arrancar el desayuno sin azúcares agregados; pasame peso y cintura si te mediste hoy (cero drama si no).",
+            ),
             (time(11, 0, tzinfo=TZ), "¿Cómo salió ese desayuno? Cuando puedas pasame la captura o los datos de MyFitnessPal."),
             (time(13, 0, tzinfo=TZ), "¿Qué almorzaste hoy? Si tenés a mano lo de MyFitnessPal, sumalo por acá."),
             (time(18, 0, tzinfo=TZ), "¿Cómo va la merienda? Contame también si hoy entrenaste."),
@@ -676,6 +872,7 @@ if __name__ == "__main__":
 
     app.add_handler(CommandHandler("semana", semana))
     app.add_handler(CommandHandler("peso", peso_cmd))
+    app.add_handler(CommandHandler("grafico", grafico_cmd))
     app.add_handler(CommandHandler("borrar_ultimo", borrar_ultimo))
     app.add_handler(MessageHandler((filters.TEXT | filters.PHOTO) & ~filters.COMMAND, handle_message))
 
