@@ -10,7 +10,7 @@ from io import BytesIO
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
-import matplotlib
+import matplotlib  # type: ignore[reportMissingModuleSource]
 from dotenv import load_dotenv
 from google import genai
 from google.genai import types
@@ -19,7 +19,7 @@ from telegram import Update
 from telegram.ext import ApplicationBuilder, CommandHandler, ContextTypes, MessageHandler, filters
 
 matplotlib.use("Agg")
-import matplotlib.pyplot as plt  # noqa: E402
+import matplotlib.pyplot as plt  # type: ignore[reportMissingModuleSource]  # noqa: E402
 
 load_dotenv()
 
@@ -398,7 +398,7 @@ def obtener_resumen_dia(fecha_str: str) -> dict:
 
         total_dia = conn.execute(
             """
-            SELECT kcal, prot, carbs, grasas
+            SELECT id, kcal, prot, carbs, grasas
             FROM logs
             WHERE fecha LIKE ? AND tipo = 'total_dia' AND kcal IS NOT NULL
             ORDER BY id DESC LIMIT 1
@@ -407,9 +407,8 @@ def obtener_resumen_dia(fecha_str: str) -> dict:
         ).fetchone()
 
         if total_dia:
-            sum_kcal, sum_prot, sum_carbs, sum_grasas = (v or 0 for v in total_dia)
-        else:
-            row = conn.execute(
+            id_total, t_kcal, t_prot, t_carbs, t_grasas = total_dia
+            extra = conn.execute(
                 """
                 SELECT
                     COALESCE(SUM(kcal), 0),
@@ -417,11 +416,14 @@ def obtener_resumen_dia(fecha_str: str) -> dict:
                     COALESCE(SUM(carbs), 0),
                     COALESCE(SUM(grasas), 0)
                 FROM logs
-                WHERE fecha LIKE ? AND COALESCE(tipo, 'comida') != 'total_dia'
+                WHERE fecha LIKE ? AND COALESCE(tipo, 'comida') != 'total_dia' AND id > ?
                 """,
-                (f"{fecha_str}%",),
+                (f"{fecha_str}%", id_total),
             ).fetchone()
-            sum_kcal, sum_prot, sum_carbs, sum_grasas = row
+            sum_kcal = (t_kcal or 0) + extra[0]
+            sum_prot = (t_prot or 0) + extra[1]
+            sum_carbs = (t_carbs or 0) + extra[2]
+            sum_grasas = (t_grasas or 0) + extra[3]
 
         entrenos = conn.execute(
             "SELECT DISTINCT entreno FROM logs WHERE fecha LIKE ? AND entreno NOT IN ('sin_dato', '')",
