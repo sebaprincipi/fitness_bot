@@ -84,13 +84,16 @@ def cargar_metas(path: Path) -> dict:
 
 
 METAS = cargar_metas(METAS_PATH)
+COMIDAS_DIA = ("desayuno", "almuerzo", "merienda", "cena")
 
 if not GEMINI_API_KEY:
     raise RuntimeError("Falta GEMINI_API_KEY en las variables de entorno.")
 
 client = genai.Client(api_key=GEMINI_API_KEY)
 
-MEDIA_GROUPS: dict[str, dict] = defaultdict(lambda: {"fotos": [], "textos": [], "task": None, "msg": None})
+MEDIA_GROUPS: dict[str, dict] = defaultdict(
+    lambda: {"fotos": [], "textos": [], "task": None, "msg": None, "bot": None}
+)
 ESPERANDO_PANTALLA_CHAT_IDS: set[int] = set()
 
 SCHEMA_PROMPT = """
@@ -101,6 +104,7 @@ captura(s) de MyFitnessPal o una mezcla de foto + caption).
 Reglas importantes para MyFitnessPal y volcados:
 - Si hay un resumen total del día (ej. "Calorías: X / Meta" + barra de macros, o el usuario aclara "todo el día" / "cierre"), "tipo" es "total_dia".
 - Si solo hay una comida puntual (ej. Desayuno, Almuerzo, Cena, Merienda), "tipo" es "comida".
+- En "comida_dia", indicá cuál de esas cuatro comidas es; usá "sin_dato" si no se puede determinar.
 - Si llegan varias imágenes juntas y una es el total diario y otras son comidas, priorizá los valores del total diario para no duplicar.
 - Si los macros están en PORCENTAJES (%) y no en gramos, calculá los gramos usando las kcal:
   - Carbohidratos (C): round((kcal * %C / 100) / 4)
@@ -114,6 +118,11 @@ Reglas importantes para MyFitnessPal y volcados:
 Devolvé ÚNICAMENTE un JSON válido con este esquema:
 {
   "tipo": "comida|total_dia",
+  "comida_dia": "desayuno|almuerzo|merienda|cena|sin_dato",
+  "comidas_pendientes": [
+    {"comida_dia": "desayuno|almuerzo|merienda|cena", "kcal": int_o_null,
+     "prot_g": int_o_null, "carbs_g": int_o_null, "grasas_g": int_o_null}
+  ],
   "tiene_numeros_mfp": true/false,
   "kcal": int_o_null,
   "prot_g": int_o_null,
@@ -138,6 +147,7 @@ def init_db():
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 fecha TEXT NOT NULL,
                 tipo TEXT DEFAULT 'comida',
+                comida_dia TEXT,
                 kcal INTEGER,
                 prot INTEGER,
                 carbs INTEGER,
@@ -174,6 +184,12 @@ def init_db():
                 nota TEXT
             )
         """)
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS cierres_pendientes (
+                fecha TEXT PRIMARY KEY,
+                comidas_faltantes TEXT NOT NULL
+            )
+        """)
         cols = {row[1] for row in conn.execute("PRAGMA table_info(logs)").fetchall()}
         if "tipo" not in cols:
             conn.execute("ALTER TABLE logs ADD COLUMN tipo TEXT DEFAULT 'comida'")
@@ -185,6 +201,25 @@ def init_db():
             conn.execute("ALTER TABLE logs ADD COLUMN azucar_desayuno TEXT DEFAULT 'sin_dato'")
         if "creatina" not in cols:
             conn.execute("ALTER TABLE logs ADD COLUMN creatina TEXT DEFAULT 'sin_dato'")
+        if "comida_dia" not in cols:
+            conn.execute("ALTER TABLE logs ADD COLUMN comida_dia TEXT")
+        logs_sin_categoria = conn.execute(
+            """
+            SELECT id, nota FROM logs
+            WHERE comida_dia IS NULL AND COALESCE(tipo, 'comida') != 'total_dia'
+            """
+        ).fetchall()
+        for log_id, nota in logs_sin_categoria:
+            coincidencias = [
+                comida
+                for comida in COMIDAS_DIA
+                if re.search(rf"\b{re.escape(comida)}\b", nota or "", re.IGNORECASE)
+            ]
+            if len(coincidencias) == 1:
+                conn.execute(
+                    "UPDATE logs SET comida_dia = ? WHERE id = ?",
+                    (coincidencias[0], log_id),
+                )
 
         cnt_medidas = conn.execute("SELECT COUNT(*) FROM medidas").fetchone()[0]
         if cnt_medidas == 0:
@@ -203,13 +238,27 @@ def _preparar_imagen(img_bytes: bytes, max_lado: int = 1280) -> Image.Image:
     return img
 
 
-def analizar_con_gemini(textos: list[str], fotos_bytes: list[bytes]) -> dict:
+def analizar_con_gemini(
+    textos: list[str],
+    fotos_bytes: list[bytes],
+    comidas_faltantes: list[str] | None = None,
+) -> dict:
     base_contents = [SCHEMA_PROMPT]
     texto_unido = " | ".join(t.strip() for t in textos if t and t.strip())
     if texto_unido:
         base_contents.append(f"Texto del usuario: {texto_unido}")
     for img_bytes in fotos_bytes:
         base_contents.append(_preparar_imagen(img_bytes))
+    if comidas_faltantes is not None:
+        base_contents.append(
+            "MODO COMPLETAR CIERRE: el cierre de este día quedó pendiente de estas comidas: "
+            f"{', '.join(comidas_faltantes)}. Analizá todo el texto y las imágenes juntas. "
+            "Devolvé en el JSON una clave 'comidas_pendientes' con un array que tenga exactamente "
+            "un objeto por cada comida faltante que puedas identificar, con las claves "
+            "'comida_dia', 'kcal', 'prot_g', 'carbs_g' y 'grasas_g'. "
+            "Usá solo las categorías faltantes indicadas y no adivines qué comida es una imagen sin contexto. "
+            "No inventes valores nutricionales que no estén en los datos."
+        )
 
     modelos = [m for m in (MODEL_NAME, FALLBACK_MODEL) if m]
     ultimo_err = None
@@ -234,6 +283,35 @@ def analizar_con_gemini(textos: list[str], fotos_bytes: list[bytes]) -> dict:
                 pytime.sleep(1.5 * (2**intento))
 
     raise ultimo_err
+
+
+def normalizar_comidas_pendientes(data: dict, faltantes: list[str]) -> list[dict] | None:
+    comidas = data.get("comidas_pendientes")
+    if not isinstance(comidas, list):
+        return None
+
+    normalizadas = []
+    registradas = set()
+    for item in comidas:
+        if not isinstance(item, dict):
+            return None
+        categoria = item.get("comida_dia")
+        if categoria not in faltantes or categoria in registradas:
+            return None
+
+        valores = {}
+        for clave in ("kcal", "prot_g", "carbs_g", "grasas_g"):
+            valor = item.get(clave)
+            if valor is not None and (
+                isinstance(valor, bool) or not isinstance(valor, (int, float)) or valor < 0
+            ):
+                return None
+            valores[clave] = int(valor) if valor is not None else None
+
+        normalizadas.append({"comida_dia": categoria, **valores})
+        registradas.add(categoria)
+
+    return normalizadas if registradas == set(faltantes) else None
 
 
 def pide_grafico_texto(texto: str) -> bool:
@@ -263,6 +341,10 @@ def pide_rehacer_cierre_texto(texto: str) -> bool:
             t,
         )
     )
+
+
+def menciona_comida_dia(texto: str) -> bool:
+    return bool(re.search(r"\b(desayun\w*|almuerz\w*|meriend\w*|cen\w*)\b", texto, re.IGNORECASE))
 
 
 def parsear_horas_pantalla(texto: str, esperando: bool) -> float | None:
@@ -424,6 +506,32 @@ def obtener_resumen_dia(fecha_str: str) -> dict:
             sum_prot = (t_prot or 0) + extra[1]
             sum_carbs = (t_carbs or 0) + extra[2]
             sum_grasas = (t_grasas or 0) + extra[3]
+        else:
+            sum_kcal, sum_prot, sum_carbs, sum_grasas = conn.execute(
+                """
+                SELECT
+                    COALESCE(SUM(kcal), 0),
+                    COALESCE(SUM(prot), 0),
+                    COALESCE(SUM(carbs), 0),
+                    COALESCE(SUM(grasas), 0)
+                FROM logs
+                WHERE fecha LIKE ? AND COALESCE(tipo, 'comida') != 'total_dia'
+                """,
+                (f"{fecha_str}%",),
+            ).fetchone()
+
+        comidas_registradas = {
+            row[0]
+            for row in conn.execute(
+                """
+                SELECT DISTINCT comida_dia
+                FROM logs
+                WHERE fecha LIKE ? AND comida_dia IN ('desayuno', 'almuerzo', 'merienda', 'cena')
+                """,
+                (f"{fecha_str}%",),
+            ).fetchall()
+        }
+        comidas_faltantes = [] if total_dia else [c for c in COMIDAS_DIA if c not in comidas_registradas]
 
         entrenos = conn.execute(
             "SELECT DISTINCT entreno FROM logs WHERE fecha LIKE ? AND entreno NOT IN ('sin_dato', '')",
@@ -464,7 +572,12 @@ def obtener_resumen_dia(fecha_str: str) -> dict:
     cumplio_kcal = cant_logs > 0 and (METAS["kcal_min"] <= sum_kcal <= METAS["kcal_max"])
     cumplio_prot = cant_logs > 0 and (sum_prot >= METAS["prot_meta"] - METAS["prot_tol"])
     cumplio_grasas = cant_logs > 0 and (METAS["grasas_min"] <= sum_grasas <= METAS["grasas_max"])
-    cumplio_objetivo = cumplio_kcal and cumplio_prot and estado_azucar != "con_azucar"
+    cumplio_objetivo = (
+        cumplio_kcal
+        and cumplio_prot
+        and estado_azucar != "con_azucar"
+        and not comidas_faltantes
+    )
 
     return {
         "fecha": fecha_str,
@@ -477,12 +590,27 @@ def obtener_resumen_dia(fecha_str: str) -> dict:
         "entrenos": ", ".join(e[0] for e in entrenos) if entrenos else "sin registro",
         "estado_azucar": estado_azucar,
         "estado_creatina": estado_creatina,
+        "comidas_faltantes": comidas_faltantes,
         "pantalla_h": pantalla_row[0] if pantalla_row else None,
         "cumplio_kcal": cumplio_kcal,
         "cumplio_prot": cumplio_prot,
         "cumplio_grasas": cumplio_grasas,
         "cumplio_objetivo": cumplio_objetivo,
     }
+
+
+def obtener_cierre_pendiente() -> tuple[str, list[str]] | None:
+    with sqlite3.connect(DB_PATH) as conn:
+        row = conn.execute(
+            "SELECT fecha, comidas_faltantes FROM cierres_pendientes ORDER BY fecha DESC LIMIT 1"
+        ).fetchone()
+    if not row:
+        return None
+
+    faltantes = json.loads(row[1])
+    if not isinstance(faltantes, list) or any(c not in COMIDAS_DIA for c in faltantes):
+        raise RuntimeError(f"Estado de cierre pendiente inválido para {row[0]}.")
+    return row[0], faltantes
 
 
 def generar_mensaje_cierre(hoy_data: dict, ayer_data: dict, es_finde: bool) -> str:
@@ -495,6 +623,7 @@ def generar_mensaje_cierre(hoy_data: dict, ayer_data: dict, es_finde: bool) -> s
         f"carbs={hoy_data['carbs']}/{METAS['carbs_meta']}g, "
         f"grasas={hoy_data['grasas']}g (meta {METAS['grasas_min']}-{METAS['grasas_max']}g), "
         f"entreno={hoy_data['entrenos']}, desayuno_azucar={hoy_data['estado_azucar']}, "
+        f"comidas_faltantes={', '.join(hoy_data['comidas_faltantes']) or 'ninguna'}, "
         f"creatina={hoy_data['estado_creatina']}, pantalla={pantalla_txt}, "
         f"cumplio_objetivo={hoy_data['cumplio_objetivo']}\n"
         f"AYER ({ayer_data['fecha']}): logs={ayer_data['cant_logs']}, "
@@ -512,6 +641,8 @@ def generar_mensaje_cierre(hoy_data: dict, ayer_data: dict, es_finde: bool) -> s
         "3. Conectá explícitamente con AYER: celebrá la racha si ayer cumplió, o marcá el rebote/aprendizaje si ayer no cumplió.\n"
         "4. Si es viernes o fin de semana, sumá una frase corta recordando reservar margen en macros/calorías si sale a la noche.\n"
         "5. Nunca penalices ni reproches si no registró peso o cintura.\n\n"
+        "6. Si faltan comidas, no presentes los números como un cierre completo ni felicites por objetivos cumplidos; "
+        "mencioná que el cálculo es parcial.\n\n"
         f"{contexto}"
     )
 
@@ -567,6 +698,16 @@ async def _enviar_cierre_fecha(bot, fecha_str: str, pedir_pantalla: bool = False
             "🌙 Dejá el celu lejos esta noche para no tentarte."
         )
 
+    faltantes = hoy_data["comidas_faltantes"]
+    faltantes_linea = ""
+    if faltantes:
+        faltantes_txt = ", ".join(faltantes)
+        faltantes_linea = (
+            f"\n\n⚠️ Me falta registrar: {faltantes_txt}. Este cierre es parcial. "
+            "Si querés, mandame todo junto lo que falta, indicando cada comida, "
+            "y vuelvo a calcular el cierre."
+        )
+
     await bot.send_message(
         chat_id=ALLOWED_ID,
         text=(
@@ -581,23 +722,109 @@ async def _enviar_cierre_fecha(bot, fecha_str: str, pedir_pantalla: bool = False
             f"{cintura_linea}"
             f"{pantalla_linea}\n\n"
             f"{mensaje_ai}"
+            f"{faltantes_linea}"
             f"{creatina_linea}"
             f"{extra_pantalla}"
         ),
     )
+    with sqlite3.connect(DB_PATH) as conn:
+        if faltantes:
+            conn.execute(
+                """
+                INSERT INTO cierres_pendientes (fecha, comidas_faltantes)
+                VALUES (?, ?)
+                ON CONFLICT(fecha) DO UPDATE SET comidas_faltantes = excluded.comidas_faltantes
+                """,
+                (fecha_str, json.dumps(faltantes)),
+            )
+        else:
+            conn.execute("DELETE FROM cierres_pendientes WHERE fecha = ?", (fecha_str,))
 
 
-async def procesar_lote(msg, textos: list[str], fotos_bytes: list[bytes]):
+async def procesar_lote(msg, textos: list[str], fotos_bytes: list[bytes], bot):
+    cierre_pendiente = obtener_cierre_pendiente()
+    texto_unido = " ".join(t for t in textos if t).strip()
+    es_completar_cierre = bool(
+        cierre_pendiente
+        and (
+            fotos_bytes
+            or menciona_comida_dia(texto_unido)
+        )
+    )
     try:
-        data = analizar_con_gemini(textos, fotos_bytes)
+        data = analizar_con_gemini(
+            textos,
+            fotos_bytes,
+            cierre_pendiente[1] if es_completar_cierre and cierre_pendiente else None,
+        )
     except Exception as e:
         await msg.reply_text(
             f"No pude leerlo con la IA ahora ({e}). Si querés, pasame los números de MyFitnessPal en texto."
         )
         return
 
+    if es_completar_cierre and cierre_pendiente:
+        comidas = normalizar_comidas_pendientes(data, cierre_pendiente[1])
+        if comidas is None:
+            faltantes_txt = ", ".join(cierre_pendiente[1])
+            await msg.reply_text(
+                f"No pude asociar todo a las comidas que faltan ({faltantes_txt}), así que no guardé cambios. "
+                "Mandame en un mismo mensaje o grupo las comidas pendientes, indicando cuál es cada una, "
+                "y vuelvo a calcular el cierre."
+            )
+            return
+
+        ahora = datetime.now(TZ).strftime("%H:%M")
+        fecha_log = f"{cierre_pendiente[0]} {ahora}"
+        fuente = (
+            "mfp_img"
+            if (fotos_bytes and data.get("tiene_numeros_mfp"))
+            else ("foto_sin_mfp" if fotos_bytes else "texto")
+        )
+        entreno = data.get("entreno")
+        if entreno not in ("fuerza", "run", "descanso"):
+            entreno = "sin_dato"
+        azucar = data.get("azucar_desayuno")
+        if azucar not in ("sin_azucar", "con_azucar"):
+            azucar = "sin_dato"
+        creatina = data.get("creatina")
+        if creatina not in ("si", "no"):
+            creatina = "sin_dato"
+        with sqlite3.connect(DB_PATH) as conn:
+            for indice, comida in enumerate(comidas):
+                conn.execute(
+                    """
+                    INSERT INTO logs (
+                        fecha, tipo, comida_dia, kcal, prot, carbs, grasas, entreno,
+                        azucar_desayuno, creatina, fuente, nota
+                    )
+                    VALUES (?, 'comida', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        fecha_log,
+                        comida["comida_dia"],
+                        comida["kcal"],
+                        comida["prot_g"],
+                        comida["carbs_g"],
+                        comida["grasas_g"],
+                        entreno if indice == 0 else "sin_dato",
+                        azucar if indice == 0 else "sin_dato",
+                        creatina if indice == 0 else "sin_dato",
+                        fuente,
+                        data.get("resumen_corto", ""),
+                    ),
+                )
+
+        comidas_txt = ", ".join(comida["comida_dia"] for comida in comidas)
+        await msg.reply_text(
+            f"Listo, registré {comidas_txt} para el {cierre_pendiente[0]}. Ahora recalculo el cierre."
+        )
+        await _enviar_cierre_fecha(bot, cierre_pendiente[0], pedir_pantalla=False)
+        return
+
     ahora = datetime.now(TZ).strftime("%Y-%m-%d %H:%M")
     tipo = data.get("tipo") if data.get("tipo") in ("comida", "total_dia") else "comida"
+    comida_dia = data.get("comida_dia") if data.get("comida_dia") in COMIDAS_DIA else None
     entreno = data.get("entreno") or "sin_dato"
     azucar = data.get("azucar_desayuno") or "sin_dato"
     creatina = data.get("creatina") if data.get("creatina") in ("si", "no") else "sin_dato"
@@ -611,11 +838,11 @@ async def procesar_lote(msg, textos: list[str], fotos_bytes: list[bytes]):
     peso_val = float(peso_kg) if (peso_kg is not None and 40 <= float(peso_kg) <= 200) else None
     cintura_val = float(cintura_cm) if (cintura_cm is not None and 45 <= float(cintura_cm) <= 180) else None
 
-    texto_unido = " ".join(t for t in textos if t).strip()
     horas_pantalla = parsear_horas_pantalla(texto_unido, esperando=False) if texto_unido else None
 
     tiene_comida = (
         any(v is not None for v in (kcal, prot, carbs, grasas))
+        or comida_dia is not None
         or entreno != "sin_dato"
         or azucar != "sin_dato"
         or creatina != "sin_dato"
@@ -630,10 +857,26 @@ async def procesar_lote(msg, textos: list[str], fotos_bytes: list[bytes]):
         if tiene_comida or fotos_bytes:
             conn.execute(
                 """
-                INSERT INTO logs (fecha, tipo, kcal, prot, carbs, grasas, entreno, azucar_desayuno, creatina, fuente, nota)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                INSERT INTO logs (
+                    fecha, tipo, comida_dia, kcal, prot, carbs, grasas, entreno,
+                    azucar_desayuno, creatina, fuente, nota
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
-                (ahora, tipo, kcal, prot, carbs, grasas, entreno, azucar, creatina, fuente, data.get("resumen_corto", "")),
+                (
+                    ahora,
+                    tipo,
+                    comida_dia,
+                    kcal,
+                    prot,
+                    carbs,
+                    grasas,
+                    entreno,
+                    azucar,
+                    creatina,
+                    fuente,
+                    data.get("resumen_corto", ""),
+                ),
             )
         if peso_val is not None or cintura_val is not None:
             conn.execute(
@@ -656,6 +899,8 @@ async def procesar_lote(msg, textos: list[str], fotos_bytes: list[bytes]):
     if tiene_comida or fotos_bytes:
         n_fotos = f" · {len(fotos_bytes)} foto(s)" if fotos_bytes else ""
         lineas.append(f"Listo, anotado ({tipo} · {entreno} · {fuente}{n_fotos}):")
+        if comida_dia:
+            lineas.append(f"• Comida: {comida_dia}")
         if kcal is not None:
             lineas.append(f"• Kcal: {kcal}")
         if prot is not None or carbs is not None or grasas is not None:
@@ -689,7 +934,7 @@ async def _flush_media_group(group_id: str, delay: float = 1.5):
     grupo = MEDIA_GROUPS.pop(group_id, None)
     if not grupo or not grupo["msg"]:
         return
-    await procesar_lote(grupo["msg"], grupo["textos"], grupo["fotos"])
+    await procesar_lote(grupo["msg"], grupo["textos"], grupo["fotos"], grupo["bot"])
 
 
 async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -714,9 +959,11 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     if texto and not img_bytes and not msg.media_group_id and pide_rehacer_cierre_texto(texto):
-        hoy_str = datetime.now(TZ).strftime("%Y-%m-%d")
-        await _enviar_cierre_fecha(context.bot, hoy_str, pedir_pantalla=False)
-        return
+        cierre_pendiente = obtener_cierre_pendiente()
+        if not (cierre_pendiente and menciona_comida_dia(texto)):
+            hoy_str = datetime.now(TZ).strftime("%Y-%m-%d")
+            await _enviar_cierre_fecha(context.bot, hoy_str, pedir_pantalla=False)
+            return
 
     if texto and not img_bytes and not msg.media_group_id:
         esperando = ALLOWED_ID in ESPERANDO_PANTALLA_CHAT_IDS
@@ -736,6 +983,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         gid = msg.media_group_id
         grupo = MEDIA_GROUPS[gid]
         grupo["msg"] = msg
+        grupo["bot"] = context.bot
         if texto:
             grupo["textos"].append(texto)
         if img_bytes:
@@ -745,7 +993,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         grupo["task"] = asyncio.create_task(_flush_media_group(gid))
         return
 
-    await procesar_lote(msg, [texto] if texto else [], [img_bytes] if img_bytes else [])
+    await procesar_lote(msg, [texto] if texto else [], [img_bytes] if img_bytes else [], context.bot)
 
 
 async def prompt_recordatorio(context: ContextTypes.DEFAULT_TYPE):
@@ -757,7 +1005,7 @@ async def prompt_recordatorio(context: ContextTypes.DEFAULT_TYPE):
                 f"{mensaje_base}\n"
                 "📸 Finde: acordate también de sacar y guardar tu foto de avance para comparar más adelante."
             )
-    elif ahora.hour == 20 and ahora.weekday() in (4, 5, 6):
+    elif ahora.hour == 22 and ahora.weekday() in (4, 5, 6):
         mensaje_base = (
             f"{mensaje_base}\n"
             "Tip de finde: si hoy o este fin de semana salís a la noche, guardate margen en calorías y macros "
@@ -890,7 +1138,7 @@ if __name__ == "__main__":
 
     if MODO_RECORDATORIOS == "noche":
         agenda = [
-            (time(20, 0, tzinfo=TZ), "Hora del volcado: pasame la captura final de MFP o todo junto (peso, cintura, entreno, azúcar y creatina)."),
+            (time(22, 0, tzinfo=TZ), "Hora del volcado: pasame la captura final de MFP o todo junto (peso, cintura, entreno, azúcar y creatina)."),
         ]
     else:
         agenda = [
@@ -901,13 +1149,13 @@ if __name__ == "__main__":
             (time(11, 0, tzinfo=TZ), "¿Cómo salió ese desayuno? Cuando puedas pasame la captura o los datos de MyFitnessPal."),
             (time(13, 0, tzinfo=TZ), "¿Qué almorzaste hoy? Si tenés a mano lo de MyFitnessPal, sumalo por acá."),
             (time(18, 0, tzinfo=TZ), "¿Cómo va la merienda? Contame también si hoy entrenaste."),
-            (time(20, 0, tzinfo=TZ), "¿Qué hay de cena? Pasame la captura o todo junto así armamos el cierre."),
+            (time(22, 0, tzinfo=TZ), "¿Qué hay de cena? Pasame la captura o todo junto así armamos el cierre."),
         ]
 
     for hora, mensaje in agenda:
         jq.run_daily(prompt_recordatorio, time=hora, data=mensaje)
 
-    jq.run_daily(resumen_diario, time=time(20, 30, tzinfo=TZ))
+    jq.run_daily(resumen_diario, time=time(22, 0, tzinfo=TZ))
 
     app.add_handler(CommandHandler("cierre", cierre_cmd))
     app.add_handler(CommandHandler("resumen", cierre_cmd))
